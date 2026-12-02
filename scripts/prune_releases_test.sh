@@ -91,7 +91,9 @@ bash "$root/scripts/prune-releases.sh"
 
 # Draft-only repositories must also be a no-op: draft entries are not
 # published releases and must never be selected for deletion.
-printf '[[{\"tag_name\":\"draft-only\",\"created_at\":\"2026-03-20T00:00:00Z\",\"published_at\":null,\"draft\":true}]]' >"$GH_RELEASE_FIXTURE"
+cat >"$GH_RELEASE_FIXTURE" <<'JSON'
+[[{"tag_name":"draft-only","created_at":"2026-03-20T00:00:00Z","published_at":null,"draft":true}]]
+JSON
 bash "$root/scripts/prune-releases.sh"
 [[ ! -s "$GH_DELETED_TAGS" ]] || {
   echo 'FAIL: draft-only release caused a deletion' >&2
