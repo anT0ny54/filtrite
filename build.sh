@@ -342,7 +342,7 @@ if [[ ! -f "$converter_bin" || ! -x "$converter_bin" || ! -s "$converter_bin" ]]
     converter_host="$converter_authority"
     if [[ "$converter_authority" =~ :([0-9]{1,5})$ ]]; then
       converter_port="${BASH_REMATCH[1]}"
-      converter_host="${converter_authority%:$converter_port}"
+      converter_host="${converter_authority%:"$converter_port"}"
     fi
     if ((${#converter_host} > 253)); then
       echo "ERROR: CONVERTER_URL must be HTTPS with a valid host and optional port, without credentials" >&2
