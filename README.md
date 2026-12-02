@@ -64,7 +64,7 @@ Every file matching `lists/*.txt` is an independent source manifest; the default
 
 Source URLs must be valid **HTTPS URLs without embedded credentials**, with no leading/trailing whitespace or literal `#` fragment delimiter. Explicit ports must be in the range 1–65535, and a source manifest must be a regular file rather than a pipe or directory. Fragments are not sent in HTTP requests; encode a literal hash as `%23`. Invalid entries fail the build with a line-numbered error instead of being silently skipped. Duplicate URLs are collapsed after canonicalizing the case-insensitive scheme and host. Manifest parsing checks the build context between lines, so large comment-heavy manifests also stop promptly on cancellation.
 
-The downloader uses a **2-minute per-request timeout** and up to **4 retries** (5 attempts per source) with exponential backoff of **0.5 s, 1 s, 2 s, and 4 s** (`Retry-After` is honored and capped at 2 minutes). All downloads for one list share an overall **15-minute deadline** hardcoded in `cmd/legacy-filter-builder`. Before each retry, the downloader checks the live remaining time and starts another attempt only when the selected backoff (including any `Retry-After` delay) plus one full per-request timeout will fit. It checks again after sleeping to account for scheduler delays, so sources handled later by the worker pool do not inherit a stale retry allowance. A source still failing after its attempts is release-fatal unless `--allow-partial` is set, while the deadline expiring is always fatal. It retries transient HTTP failures (408, 429, 500, 502, 503, 504; other statuses such as 404 or 501 are not retried), request/network timeouts, unexpected EOF/connection closure, and `ECONNRESET`; caller cancellation and the overall deadline are not retried. Each source is capped at 50 MiB and each manifest at 500 MiB, including cached bytes; concurrent readers reserve the shared budget before reading and wait for in-flight reservations to settle before declaring exhaustion. Bytes from failed or rejected attempts are refunded, including bytes already read when a local destination write fails partway through. A response reader that returns `(0, nil)` 100 times consecutively is treated as stalled (using `io.ErrNoProgress`), both while budget remains and during the one-byte probe that distinguishes exact-budget EOF from additional data; any delivered bytes or read error resets that counter. If cached sources alone exhaust the manifest budget, the sources that were never fetched are reported as failed (so `--allow-partial` cannot count them as successes). At most 100 sources are accepted (an empty or oversized list is rejected before any download or cache directory is created) and up to 8 workers are used (never more than the number of sources still to download). Redirects are limited to 4 hops (the redirect guard counts the initial request, so a 5th hop is refused), HTTPS→HTTP downgrades and credential-bearing redirects are refused, HTML error pages are rejected (a response whose body begins, after an optional BOM and surrounding whitespace, with `<!doctype html`, `<html`, `<head`, or `<body` is treated as an error, compared case-insensitively), and source result order is preserved for deterministic reporting. The command-line builder handles Ctrl-C (`SIGINT`) and termination (`SIGTERM`) as context cancellation, stopping in-flight downloads and checking cancellation between input lines. Intermediate and final external-sort merges also poll the context during long merge work, and the sorter checks again at its atomic publication boundary, leaving any previous output intact when cancellation is observed before replacement. Successful output publication is the build commit point: cancellation arriving after the atomic rename does not turn the committed build into a reported failure or suppress its summary.
+The downloader uses a **2-minute per-request timeout** and up to **4 retries** (5 attempts per source) with exponential backoff of **0.5 s, 1 s, 2 s, and 4 s** (`Retry-After` is honored and capped at 2 minutes). Each generated list gets one hardcoded **15-minute manifest-wide deadline** in `cmd/legacy-filter-builder` (not a fresh deadline for each source URL), shared by cache validation, source downloads, rule parsing, and sorting. Before each retry, the downloader checks the live remaining time and starts another attempt only when the selected backoff (including any `Retry-After` delay) plus one full per-request timeout will fit. It checks again after sleeping to account for scheduler delays, so sources handled later by the worker pool do not inherit a stale retry allowance. A source still failing after its attempts is release-fatal unless `--allow-partial` is set, while the deadline expiring is always fatal. It retries transient HTTP failures (408, 429, 500, 502, 503, 504; other statuses such as 404 or 501 are not retried), request/network timeouts, unexpected EOF/connection closure, and `ECONNRESET`; caller cancellation and the overall deadline are not retried. Each source is capped at 50 MiB and each manifest at 500 MiB, including cached bytes; concurrent readers reserve the shared budget before reading and wait for in-flight reservations to settle before declaring exhaustion. Bytes from failed or rejected attempts are refunded, including bytes already read when a local destination write fails partway through. A response reader that returns `(0, nil)` 100 times consecutively is treated as stalled (using `io.ErrNoProgress`), both while budget remains and during the one-byte probe that distinguishes exact-budget EOF from additional data; any delivered bytes or read error resets that counter. If cached sources alone exhaust the manifest budget, the sources that were never fetched are reported as failed (so `--allow-partial` cannot count them as successes). At most 100 sources are accepted (an empty or oversized list is rejected before any download or cache directory is created) and up to 8 workers are used (never more than the number of sources still to download). Redirects are limited to 4 hops (the redirect guard counts the initial request, so a 5th hop is refused), HTTPS→HTTP downgrades and credential-bearing redirects are refused, HTML error pages are rejected (a response whose body begins, after an optional BOM and surrounding whitespace, with `<!doctype html`, `<html`, `<head`, or `<body` is treated as an error, compared case-insensitively), and source result order is preserved for deterministic reporting. The command-line builder handles Ctrl-C (`SIGINT`) and termination (`SIGTERM`) as context cancellation, stopping in-flight downloads and checking cancellation between input lines. Intermediate and final external-sort merges also poll the context during long merge work, and the sorter checks again at its atomic publication boundary, leaving any previous output intact when cancellation is observed before replacement. Successful output publication is the build commit point: cancellation arriving after the atomic rename does not turn the committed build into a reported failure or suppress its summary.
 
 The production builder uses an external merge sort with an 8 MiB default in-memory chunk size. That trades some temporary disk I/O for substantially lower peak RAM when large filter collections are processed.
 
@@ -90,16 +90,19 @@ Each manifest is otherwise identical in format to `lists/adblock.txt`: one HTTPS
 
 Requirements:
 
-- Stable Go 1.27.4+ installed locally for this source tree. Before cleanup, `build.sh` checks the installed version with `GOTOOLCHAIN=local go env GOVERSION`, so an automatic toolchain download cannot substitute for the required local toolchain.
+- Stable Go 1.27.4+ installed locally for this source tree. Before cleanup, `build.sh` checks the installed version with `GOTOOLCHAIN=local go env GOVERSION`, so an automatic toolchain download cannot substitute for the required local toolchain. The GitHub Actions build selects its Go version from the same `go.mod` declaration with `actions/setup-go` and `go-version-file: go.mod`.
 - Bash 4+, `awk`, and GNU coreutils (`realpath`, `stat`, plus standard file utilities used by the script).
 - `mktemp`, `curl`, and `unzip` only when the cached `deps/ruleset_converter` is missing or needs to be refreshed.
 - `sha256sum` only when `CONVERTER_SHA256` is set.
+
 - A Linux-compatible `ruleset_converter` binary is downloaded automatically on the first `build.sh` run and cached in `deps/`. A cached converter must be a non-empty executable file; invalid directories and broken/non-executable converter symlinks are rejected.
+
+The command examples invoke shell scripts through `bash`, so they also work when a downloaded source archive does not preserve executable permission bits.
 
 Run:
 
 ```sh
-./build.sh
+bash ./build.sh
 ```
 
 Outputs (per list `<name>`, see "Multiple named lists" above):
@@ -157,7 +160,7 @@ The legacy-filter builder uses an **8 MiB default in-memory sort chunk**, measur
 Run the text-level sanity check on a generated list with:
 
 ```sh
-./scripts/validate.sh filters/adblock.txt
+bash ./scripts/validate.sh filters/adblock.txt
 ```
 
 `build.sh` runs this on every generated list before invoking the converter. The validator checks whitespace, cosmetic/scriptlet/regex syntax, the supported modifier subset, hostname label boundaries and length limits (matching the Go normalizer), and the required `$third-party` guard on bare `||host^` rules. It does not fully emulate Chromium's parser; the final authority remains Chromium's `ruleset_converter`, which is executed by `build.sh` after the text builder completes.
@@ -167,17 +170,17 @@ The anchored-URL character set the validator enforces is the same conservative p
 The shell validator is deliberately a line-local sanity check rather than a second copy of the Go parser (`internal/filter/filter.go` remains the single source of normalization logic). It rejects unterminated `||host` rules and only reads a readable, non-empty regular file. Regression tests keep it honest:
 
 ```sh
-./scripts/validate_test.sh
+bash ./scripts/validate_test.sh
 ```
 
-This feeds known-good and known-malformed generated rules through `validate.sh`. When `deps/ruleset_converter` exists (after `./build.sh`), each known-good fixture rule is also run through the real converter, which catches a fixture the validator accepts but Chromium rejects. Malformed fixtures are not sent to the converter. The validator is only a line-local sanity check, so it is not a full emulation of Chromium; the complete generated list is converted by `build.sh` itself, and a list Chromium rejects fails the build. The CI workflow runs this test after the build.
+This feeds known-good and known-malformed generated rules through `validate.sh`. When `deps/ruleset_converter` exists (after `bash ./build.sh`), each known-good fixture rule is also run through the real converter, which catches a fixture the validator accepts but Chromium rejects. Malformed fixtures are not sent to the converter. The validator is only a line-local sanity check, so it is not a full emulation of Chromium; the complete generated list is converted by `build.sh` itself, and a list Chromium rejects fails the build. The CI workflow runs this test after the build.
 
 `scripts/prune-releases.sh` requires an authenticated GitHub CLI (`gh`), `jq`, and `GITHUB_REPOSITORY=owner/repository`. It passes that repository explicitly to both release listing and deletion, so cleanup does not depend on whichever repository the current checkout has configured as `gh`'s default. It keeps the two newest published releases by publication time (unpublished drafts do not count) and deletes older published releases with their tags. The helper uses `gh api --paginate --slurp` to retrieve every page, then pipes the combined JSON to standalone `jq` for filtering and sorting; it does not combine `gh api --slurp` with `--jq`, which are mutually exclusive options. To run it manually, set `GITHUB_REPOSITORY` to the intended repository, install `jq`, and authenticate `gh` with permission to delete releases. `scripts/prune_releases_test.sh` checks the helper offline using a fake `gh` command and real `jq`; it covers paginated and out-of-order release data, publication-time ordering, draft exclusion (including draft-only repositories), empty release lists, explicit target-repository selection, rejection of unsupported `gh api` option combinations, and API/deletion failures. The CI workflow runs this regression test before building.
 
 `scripts/build_preflight_test.sh` covers the path-safety preflight that `build.sh` runs before it deletes any previous output: symlink, hard-link, and alias rejection, plus converter URL authority checks (including IPv6 structure and DNS length), percent-escape validation (malformed or incomplete escapes are rejected while valid escapes pass), checksum, size-limit, and Go-version validation. It uses a fake `go` binary, so it needs neither network access nor a Go 1.27.4 toolchain. The script reports its fixture count dynamically:
 
 ```sh
-./scripts/build_preflight_test.sh
+bash ./scripts/build_preflight_test.sh
 ```
 
 Run the unit tests, the race-enabled suite, and static analysis:
@@ -187,6 +190,11 @@ go test ./...
 go test -race ./...
 go vet ./...
 ```
+
+Keep the two test commands separate: `go test ./...` exercises the suite
+without race instrumentation, while `go test -race ./...` adds runtime data-race
+detection. The race-enabled run complements rather than replaces the regular
+run.
 
 Longer fuzzing runs are available for the two most security-relevant parsers;
 use them when touching normalization or source-manifest parsing:
@@ -217,8 +225,8 @@ For Cromite, use this output only when the specific build/configuration you are 
 1. Fork the repository if you want your own independently maintained build.
 2. Edit `lists/adblock.txt` to add/remove source URLs, and/or add another `lists/<name>.txt` manifest for a separate named list.
 3. Edit `custom-rules.txt` for local legacy-compatible network rules; it's applied to every list when non-empty (an empty file is skipped).
-4. Run the test suite (`go test ./...`).
-5. Run `./build.sh`.
+4. Run the unit tests, race-enabled tests, and static analysis (`go test ./...`, `go test -race ./...`, and `go vet ./...`).
+5. Run `bash ./build.sh`.
 6. Publish the generated `dist/<name>.dat` assets from your release process.
 
 Keep custom rules within the supported syntax policy above. A rule that is useful in uBlock Origin may still be invalid for this legacy engine.
@@ -227,7 +235,7 @@ Keep custom rules within the supported syntax policy above. A rule that is usefu
 
 Third-party filter sources keep their own licenses and terms. Do not assume that the MIT license covering this repository also licenses the downloaded filter content.
 
-The build workflow (`.github/workflows/build.yml`) runs `go test ./...`, `go vet ./...`, and `scripts/build_preflight_test.sh` before building (Go module caching is disabled because the module has no dependencies and no `go.sum`), runs `build.sh` (which validates every generated list), and then runs `scripts/validate_test.sh` against the freshly downloaded converter. It runs daily at 03:17 UTC, on manual dispatch, and on pushes to `main` that touch `lists/*.txt`, `custom-rules.txt`, `cmd/**`, `internal/**`, `build.sh`, `scripts/**`, `go.mod`, or the workflow itself. Runs are serialized (`cancel-in-progress: false`) so a release in progress is never cancelled. Each run publishes every `dist/*.dat` as a new timestamp-tagged release (body from `build/release-summary.md`) and keeps only the latest 2 releases. The cleanup step paginates through all releases, excludes drafts, orders published releases by publication time, and deletes older releases together with their tags via the GitHub CLI and `jq`; it uses the workflow's `contents: write` token rather than a third-party release-cleanup action. Source-download failures are release-fatal unless a caller explicitly uses the builder's `--allow-partial` option outside the release workflow.
+The build workflow (`.github/workflows/build.yml`) runs `go test ./...`, `go test -race ./...`, `go vet ./...`, `scripts/build_preflight_test.sh`, and `scripts/prune_releases_test.sh` before building (Go module caching is disabled because the module has no dependencies and no `go.sum`), runs `build.sh` (which validates every generated list), and then runs `scripts/validate_test.sh` against the freshly downloaded converter. It runs daily at 03:17 UTC, on manual dispatch, and on pushes to `main` that touch `lists/*.txt`, `custom-rules.txt`, `cmd/**`, `internal/**`, `build.sh`, `scripts/**`, `go.mod`, or the workflow itself. Runs are serialized (`cancel-in-progress: false`) so a release in progress is never cancelled. Each run publishes every `dist/*.dat` as a new timestamp-tagged release (body from `build/release-summary.md`) and keeps only the latest 2 releases. The cleanup step paginates through all releases, excludes drafts, orders published releases by publication time, and deletes older releases together with their tags via the GitHub CLI and `jq`; it uses the workflow's `contents: write` token rather than a third-party release-cleanup action. Source-download failures are release-fatal unless a caller explicitly uses the builder's `--allow-partial` option outside the release workflow. Documentation-only pushes (for example, changes limited to `README.md` or `CHANGELOG.md`) do not start an immediate build; the scheduled and manual runs remain available.
 
 ### Keep-alive workflow
 
