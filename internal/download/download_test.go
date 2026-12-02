@@ -44,7 +44,7 @@ func TestRetryableClassification(t *testing.T) {
 
 func TestRepositorySourceManifestIsValid(t *testing.T) {
 	path := filepath.Join("..", "..", "lists", "adblock.txt")
-	urls, err := URLsFromFile(path)
+	urls, err := URLsFromFileContext(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +86,7 @@ func TestURLsFromFileRejectsInvalidSource(t *testing.T) {
 	if err := os.WriteFile(path, []byte(input), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := URLsFromFile(path)
+	_, err := URLsFromFileContext(context.Background(), path)
 	if err == nil || !strings.Contains(err.Error(), "line 3") {
 		t.Fatalf("expected line-numbered validation error, got %v", err)
 	}
@@ -94,7 +94,7 @@ func TestURLsFromFileRejectsInvalidSource(t *testing.T) {
 
 func TestURLsFromFileRejectsNonRegularManifest(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := URLsFromFile(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+	if _, err := URLsFromFileContext(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("URLsFromFile error=%v, want non-regular manifest rejection", err)
 	}
 }
@@ -111,7 +111,7 @@ func TestURLsFromFileRejectsInvalidPorts(t *testing.T) {
 			if err := os.WriteFile(path, []byte(sourceURL+"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := URLsFromFile(path); err == nil || !strings.Contains(err.Error(), "line 1") || !strings.Contains(err.Error(), "port must be between 1 and 65535") {
+			if _, err := URLsFromFileContext(context.Background(), path); err == nil || !strings.Contains(err.Error(), "line 1") || !strings.Contains(err.Error(), "port must be between 1 and 65535") {
 				t.Fatalf("URLsFromFile error=%v, want line-numbered invalid-port error", err)
 			}
 		})
@@ -124,7 +124,7 @@ func TestURLsFromFileRejectsWhitespace(t *testing.T) {
 	if err := os.WriteFile(path, []byte(" https://example.com/list.txt\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := URLsFromFile(path); err == nil || !strings.Contains(err.Error(), "whitespace") {
+	if _, err := URLsFromFileContext(context.Background(), path); err == nil || !strings.Contains(err.Error(), "whitespace") {
 		t.Fatalf("expected whitespace validation error, got %v", err)
 	}
 }
@@ -136,7 +136,7 @@ func TestURLsFromFileCanonicalizesHostCase(t *testing.T) {
 	if err := os.WriteFile(path, []byte(input), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	urls, err := URLsFromFile(path)
+	urls, err := URLsFromFileContext(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,14 +151,14 @@ func TestURLsFromFileAcceptsBOMOnlyAtFileStart(t *testing.T) {
 	if err := os.WriteFile(path, []byte("\uFEFFhttps://first.example/list.txt\n\uFEFFhttps://second.example/list.txt\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := URLsFromFile(path); err == nil || !strings.Contains(err.Error(), "line 2") {
+	if _, err := URLsFromFileContext(context.Background(), path); err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Fatalf("URLsFromFile error=%v, want line-2 rejection for an interior BOM", err)
 	}
 
 	if err := os.WriteFile(path, []byte("\uFEFFhttps://first.example/list.txt\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	urls, err := URLsFromFile(path)
+	urls, err := URLsFromFileContext(context.Background(), path)
 	if err != nil {
 		t.Fatalf("leading BOM rejected: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestURLsFromFileAllowsPercentEncodedHash(t *testing.T) {
 	if err := os.WriteFile(path, []byte(want+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	urls, err := URLsFromFile(path)
+	urls, err := URLsFromFileContext(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestURLsFromFileRejectsLiteralFragmentDelimiter(t *testing.T) {
 	if err := os.WriteFile(path, []byte("https://example.com/list.txt#fragment\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := URLsFromFile(path); err == nil || !strings.Contains(err.Error(), "URL fragments are not allowed") {
+	if _, err := URLsFromFileContext(context.Background(), path); err == nil || !strings.Contains(err.Error(), "URL fragments are not allowed") {
 		t.Fatalf("expected a fragment validation error, got %v", err)
 	}
 }

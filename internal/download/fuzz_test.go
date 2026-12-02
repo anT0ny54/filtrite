@@ -1,6 +1,7 @@
 package download
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,7 +35,7 @@ func FuzzURLsFromFile(f *testing.F) {
 		if err := os.WriteFile(path, []byte(manifest), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		urls, err := URLsFromFile(path)
+		urls, err := URLsFromFileContext(context.Background(), path)
 		if err != nil {
 			return
 		}

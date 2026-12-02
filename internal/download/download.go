@@ -65,10 +65,6 @@ func newClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func URLsFromFile(path string) ([]string, error) {
-	return URLsFromFileContext(context.Background(), path)
-}
-
 // URLsFromFileContext parses a source manifest and checks ctx between lines,
 // so a canceled build does not have to finish scanning a large comment-heavy
 // manifest before it can stop.
