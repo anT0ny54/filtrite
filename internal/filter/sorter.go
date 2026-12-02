@@ -45,7 +45,7 @@ func NewExternalSorter(dir string, chunkBytes int64) (*ExternalSorter, error) {
 		return nil, fmt.Errorf("sort directory is empty")
 	}
 	if chunkBytes <= 0 {
-		// Same policy as run() in cmd/legacy-filter-builder: silent
+		// Same policy as runWithContext() in cmd/legacy-filter-builder: silent
 		// coercion to the default hides caller mistakes, so reject them.
 		return nil, fmt.Errorf("sort chunk size must be positive")
 	}
@@ -100,10 +100,6 @@ func (s *ExternalSorter) Add(rule string) error {
 		return s.flushChunk()
 	}
 	return nil
-}
-
-func (s *ExternalSorter) Finish(output string) (result SortResult, err error) {
-	return s.FinishContext(context.Background(), output)
 }
 
 // FinishContext sorts and atomically publishes the generated rules unless ctx

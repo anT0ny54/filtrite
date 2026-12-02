@@ -13,7 +13,7 @@ import (
 func readRules(t *testing.T, in, rej string) ([]string, Stats) {
 	t.Helper()
 	var rules []string
-	st, err := ReadFileToSink(in, rej, func(rule string) error {
+	st, err := ReadFileToSinkContext(context.Background(), in, rej, func(rule string) error {
 		rules = append(rules, rule)
 		return nil
 	})
@@ -39,7 +39,7 @@ func optimizeRules(t *testing.T, rules []string) ([]string, int) {
 			t.Fatal(err)
 		}
 	}
-	result, err := sorter.Finish(out)
+	result, err := sorter.FinishContext(context.Background(), out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +527,7 @@ func TestFullyAnchoredURLRules(t *testing.T) {
 func TestFullyAnchoredURLHostCasingDeduplicates(t *testing.T) {
 	// Two sources shipping the same fully-anchored rule with different host
 	// casing must normalize to the same string and collapse to one rule.
-	// ReadFileToSink does not deduplicate: both rules are streamed to the
+	// ReadFileToSinkContext does not deduplicate: both rules are streamed to the
 	// sink with the host lower-cased, and the external sorter then collapses
 	// them into a single output line.
 	dir := t.TempDir()
@@ -571,7 +571,7 @@ func TestReadFileToSinkStreamsRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []string
-	st, err := ReadFileToSink(in, rej, func(rule string) error {
+	st, err := ReadFileToSinkContext(context.Background(), in, rej, func(rule string) error {
 		got = append(got, rule)
 		return nil
 	})
@@ -665,7 +665,7 @@ func TestReadFileToSinkEnforcesExactLineLengthLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var accepted string
-	stats, err := ReadFileToSink(in, rej, func(rule string) error {
+	stats, err := ReadFileToSinkContext(context.Background(), in, rej, func(rule string) error {
 		accepted = rule
 		return nil
 	})
@@ -679,7 +679,7 @@ func TestReadFileToSinkEnforcesExactLineLengthLimit(t *testing.T) {
 	if err := os.WriteFile(in, []byte(maxLine+"a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadFileToSink(in, rej, func(string) error { return nil }); err == nil || !strings.Contains(err.Error(), "line exceeds") {
+	if _, err := ReadFileToSinkContext(context.Background(), in, rej, func(string) error { return nil }); err == nil || !strings.Contains(err.Error(), "line exceeds") {
 		t.Fatalf("line longer than %d bytes error=%v, want line-limit error", maxRuleLineBytes, err)
 	}
 }
@@ -693,8 +693,8 @@ func TestReadFileToSinkFlushesRejectedReportOnScanError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ReadFileToSink(in, rej, func(string) error { return nil }); err == nil || !strings.Contains(err.Error(), "line exceeds") {
-		t.Fatalf("ReadFileToSink error=%v, want line-limit error", err)
+	if _, err := ReadFileToSinkContext(context.Background(), in, rej, func(string) error { return nil }); err == nil || !strings.Contains(err.Error(), "line exceeds") {
+		t.Fatalf("ReadFileToSinkContext error=%v, want line-limit error", err)
 	}
 	report, err := os.ReadFile(rej)
 	if err != nil {

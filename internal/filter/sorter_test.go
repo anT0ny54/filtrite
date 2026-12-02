@@ -72,7 +72,7 @@ func TestExternalSorterMergesDeduplicatesAndGuardsBareDomains(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	result, err := sorter.Finish(output)
+	result, err := sorter.FinishContext(context.Background(), output)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestExternalSorterForcesMultipleChunks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	result, err := sorter.Finish(output)
+	result, err := sorter.FinishContext(context.Background(), output)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,13 +129,13 @@ func TestExternalSorterRejectsUseAfterFinish(t *testing.T) {
 	if err := sorter.Add("||example.com^"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sorter.Finish(output); err != nil {
+	if _, err := sorter.FinishContext(context.Background(), output); err != nil {
 		t.Fatal(err)
 	}
 	if err := sorter.Add("||another.example^"); err == nil {
 		t.Fatal("Add after Finish succeeded")
 	}
-	if _, err := sorter.Finish(output); err == nil {
+	if _, err := sorter.FinishContext(context.Background(), output); err == nil {
 		t.Fatal("second Finish succeeded")
 	}
 }
@@ -202,7 +202,7 @@ func TestExternalSorterDoesNotFollowPreexistingChunkLinks(t *testing.T) {
 				t.Fatal(err)
 			}
 			output := filepath.Join(dir, "filters.txt")
-			if _, err := sorter.Finish(output); err != nil {
+			if _, err := sorter.FinishContext(context.Background(), output); err != nil {
 				t.Fatal(err)
 			}
 
@@ -243,7 +243,7 @@ func TestExternalSorterMergesBeyondFanInAndDeduplicatesAcrossGroups(t *testing.T
 		}
 	}
 
-	result, err := sorter.Finish(output)
+	result, err := sorter.FinishContext(context.Background(), output)
 	if err != nil {
 		t.Fatal(err)
 	}

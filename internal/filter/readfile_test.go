@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,7 +30,7 @@ func TestReadFileToSinkReportsPhysicalLineNumbers(t *testing.T) {
 	}
 
 	var got []string
-	stats, err := ReadFileToSink(in, rej, func(rule string) error {
+	stats, err := ReadFileToSinkContext(context.Background(), in, rej, func(rule string) error {
 		got = append(got, rule)
 		return nil
 	})
@@ -74,7 +75,7 @@ func TestReadFileToSinkDoesNotTruncateExternalHardLinkToReport(t *testing.T) {
 		t.Skipf("hard links unavailable: %v", err)
 	}
 
-	if _, err := ReadFileToSink(input, report, func(string) error { return nil }); err != nil {
+	if _, err := ReadFileToSinkContext(context.Background(), input, report, func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(external); err != nil || string(got) != sentinel {

@@ -28,18 +28,13 @@ type Stats struct {
 
 type RuleSink func(string) error
 
-// ReadFileToSink parses and normalizes one input file without retaining its
-// accepted rules. The sink owns downstream storage, which allows the
-// production build to use an external sorter instead of a process-wide map
-// and full in-memory rule slice.
-func ReadFileToSink(input, rejectedPath string, sink RuleSink) (Stats, error) {
-	return ReadFileToSinkContext(context.Background(), input, rejectedPath, sink)
-}
-
-// ReadFileToSinkContext is ReadFileToSink with cooperative cancellation. It
-// checks ctx between input lines and once more at EOF, so a canceled build
-// stops parsing promptly instead of finishing a large source before sorting.
-// Any rejected-report records buffered before cancellation are still finalized.
+// ReadFileToSinkContext parses and normalizes one input file without retaining
+// its accepted rules. The sink owns downstream storage, which lets the
+// production build use an external sorter instead of a process-wide map and
+// full in-memory rule slice. It checks ctx between input lines and once more at
+// EOF, so a canceled build stops parsing promptly instead of finishing a large
+// source before sorting. Any rejected-report records buffered before
+// cancellation are still finalized.
 func ReadFileToSinkContext(ctx context.Context, input, rejectedPath string, sink RuleSink) (stats Stats, returnErr error) {
 	if ctx == nil {
 		ctx = context.Background()
