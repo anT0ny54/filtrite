@@ -13,20 +13,6 @@ import (
 	"filtrite/internal/filter"
 )
 
-type cancelAfterOutputPublicationContext struct {
-	context.Context
-	cancel       context.CancelFunc
-	outputPath   string
-	previousText string
-}
-
-func (c *cancelAfterOutputPublicationContext) Err() error {
-	if output, err := os.ReadFile(c.outputPath); err == nil && string(output) != c.previousText {
-		c.cancel()
-	}
-	return c.Context.Err()
-}
-
 func TestRunWithCanceledContextLeavesExistingFilesUntouched(t *testing.T) {
 	dir := t.TempDir()
 	sources := filepath.Join(dir, "sources.txt")
@@ -89,22 +75,51 @@ func TestRunCompletesSummaryWhenCancellationOccursAfterOutputPublication(t *test
 		t.Fatal(err)
 	}
 
-	baseCtx, cancel := context.WithCancel(context.Background())
+	// The "Read lines:" status line is printed only after the sorter has
+	// atomically published the output and before the summary is written. Watch
+	// stdout and cancel the build at that line, so cancellation provably arrives
+	// after the commit boundary rather than before it.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx := &cancelAfterOutputPublicationContext{
-		Context:      baseCtx,
-		cancel:       cancel,
-		outputPath:   output,
-		previousText: previousOutput,
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := runWithContext(ctx, sources, "", output, buildDir, cacheDir, summary, false, filter.DefaultSortChunkBytes); err != nil {
-		t.Fatalf("runWithContext error=%v, want committed build success", err)
+	originalStdout := os.Stdout
+	os.Stdout = stdoutWriter
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		var captured string
+		chunk := make([]byte, 4096)
+		for {
+			n, readErr := stdoutReader.Read(chunk)
+			captured += string(chunk[:n])
+			if strings.Contains(captured, "Read lines:") {
+				cancel()
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	runErr := runWithContext(ctx, sources, "", output, buildDir, cacheDir, summary, false, filter.DefaultSortChunkBytes)
+	os.Stdout = originalStdout
+	if err := stdoutWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-watched
+	if err := stdoutReader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if runErr != nil {
+		t.Fatalf("runWithContext error=%v, want committed build success", runErr)
 	}
 	if !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatal("test context did not cancel after observing the published output")
+		t.Fatal("cancellation was not delivered after the output was published")
 	}
-	if got, err := os.ReadFile(output); err != nil || string(got) != "||cached.example^$third-party\n" {
-		t.Fatalf("published output=%q err=%v", got, err)
+	if got, readErr := os.ReadFile(output); readErr != nil || string(got) != "||cached.example^$third-party\n" {
+		t.Fatalf("published output=%q err=%v", got, readErr)
 	}
 	gotSummary, err := os.ReadFile(summary)
 	if err != nil {
@@ -148,7 +163,7 @@ func TestRunFailsOnPartialSourceDownloadsByDefault(t *testing.T) {
 	if err := os.WriteFile(summary, []byte("stale=true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := run(sources, custom, output, buildDir, cacheDir, summary, false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, custom, output, buildDir, cacheDir, summary, false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "refusing to publish a partial ruleset") {
 		t.Fatalf("run error=%v, want release-fatal partial-download error", err)
 	}
@@ -184,7 +199,7 @@ func TestRunAllowsExplicitPartialBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := run(sources, custom, output, buildDir, cacheDir, "", true, filter.DefaultSortChunkBytes); err != nil {
+	if err := runWithContext(context.Background(), sources, custom, output, buildDir, cacheDir, "", true, filter.DefaultSortChunkBytes); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(output)
@@ -207,7 +222,7 @@ func TestRunValidatesCustomBeforeDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := run(sources, custom, filepath.Join(dir, "filters.txt"), filepath.Join(dir, "work"), "", "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, custom, filepath.Join(dir, "filters.txt"), filepath.Join(dir, "work"), "", "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "custom rules") {
 		t.Fatalf("run error=%v, want custom-rule validation error before download", err)
 	}
@@ -236,7 +251,7 @@ func TestRunWithCacheDoesNotCreateRawDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := run(sources, custom, output, buildDir, cacheDir, filepath.Join(buildDir, "build-summary.env"), false, filter.DefaultSortChunkBytes); err != nil {
+	if err := runWithContext(context.Background(), sources, custom, output, buildDir, cacheDir, filepath.Join(buildDir, "build-summary.env"), false, filter.DefaultSortChunkBytes); err != nil {
 		t.Fatal(err)
 	}
 	// Regression: a cache-enabled build must never create the raw/ staging
@@ -273,7 +288,7 @@ func TestRunRejectsOutputOrSummaryAliasingSourceManifest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := run(sources, custom, tt.output, buildDir, "", tt.summary, false, filter.DefaultSortChunkBytes)
+			err := runWithContext(context.Background(), sources, custom, tt.output, buildDir, "", tt.summary, false, filter.DefaultSortChunkBytes)
 			if err == nil || !strings.Contains(err.Error(), "must not alias") {
 				t.Fatalf("run error=%v, want path-alias rejection", err)
 			}
@@ -305,7 +320,7 @@ func TestRunRejectsSummaryCollidingWithRejectedReportWithoutDeletingIt(t *testin
 	if err := os.WriteFile(summary, []byte(sentinel), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := run(sources, "", filepath.Join(dir, "filters.txt"), buildDir, "", summary, false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", filepath.Join(dir, "filters.txt"), buildDir, "", summary, false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "must not alias or overlap") {
 		t.Fatalf("run error=%v, want summary/report collision rejection", err)
 	}
@@ -326,7 +341,7 @@ func TestRunRejectsOutputInsideSharedCacheDirectory(t *testing.T) {
 	}
 	cacheDir := filepath.Join(dir, "cache")
 	output := filepath.Join(cacheDir, "filters.txt")
-	err := run(sources, "", output, filepath.Join(dir, "work"), cacheDir, "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", output, filepath.Join(dir, "work"), cacheDir, "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "must not alias or overlap") {
 		t.Fatalf("run error=%v, want output/cache collision rejection", err)
 	}
@@ -347,7 +362,7 @@ func TestRunRejectsInputsInsideDeletedStagingDirectories(t *testing.T) {
 	if err := os.WriteFile(sources, []byte(manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := run(sources, "", filepath.Join(dir, "filters.txt"), buildDir, "", "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", filepath.Join(dir, "filters.txt"), buildDir, "", "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "must not alias or overlap") {
 		t.Fatalf("run error=%v, want staging-directory overlap rejection", err)
 	}
@@ -387,7 +402,7 @@ func TestRunRejectsInputAliasedThroughSymlinkedSortDirectory(t *testing.T) {
 	if err := os.WriteFile(cacheEntry, []byte("||cached.example^\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := run(sources, "", filepath.Join(root, "filters.txt"), buildDir, cacheDir, "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", filepath.Join(root, "filters.txt"), buildDir, cacheDir, "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "must not alias or overlap") {
 		t.Fatalf("run error=%v, want symlink-resolved staging overlap rejection", err)
 	}
@@ -422,7 +437,7 @@ func TestRunRejectsSymlinkedRejectedReportPath(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	err := run(sources, "", output, buildDir, "", "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", output, buildDir, "", "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "source rejection report path must not be a symlink") {
 		t.Fatalf("run error=%v, want symlinked report-path rejection", err)
 	}
@@ -456,7 +471,7 @@ func TestRunRejectsSymlinkedSortDirectoryBeforeCleaningIt(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	err := run(sources, "", output, buildDir, "", "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", output, buildDir, "", "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "sort temporary directory path must not be a symlink") {
 		t.Fatalf("run error=%v, want symlinked sort-directory rejection", err)
 	}
@@ -483,7 +498,7 @@ func TestRunRejectsNonDirectorySortPathWithoutDeletingIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := run(sources, "", output, buildDir, "", "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", output, buildDir, "", "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "sort temporary directory path is not a directory") {
 		t.Fatalf("run error=%v, want non-directory sort-path rejection", err)
 	}
@@ -523,7 +538,7 @@ func TestRunRejectsOutputAliasedThroughSymlinkThenParent(t *testing.T) {
 	// Keep the raw "alias/.." spelling: filepath.Join would clean it before
 	// the path resolver could apply symlink-aware filesystem semantics.
 	output := aliasDir + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "sources.txt"
-	err := run(sources, "", output, filepath.Join(root, "work"), cacheDir, "", false, filter.DefaultSortChunkBytes)
+	err := runWithContext(context.Background(), sources, "", output, filepath.Join(root, "work"), cacheDir, "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "source manifest and output paths must not alias") {
 		t.Fatalf("run error=%v, want symlink/parent path-alias rejection", err)
 	}

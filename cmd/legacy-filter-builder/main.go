@@ -31,15 +31,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := runWithContext(ctx, *sources, *custom, *output, *buildDir, *cacheDir, *summary, *allowPartial, *sortChunkBytes)
 	stop()
-	// run() and filter.NewExternalSorter share one policy: a non-positive
+	// runWithContext() and filter.NewExternalSorter share one policy: a non-positive
 	// --sort-chunk-bytes is an error, never silently coerced to the default.
 	if err != nil {
 		log.Fatal(err)
 	}
-}
-
-func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allowPartial bool, sortChunkBytes int64) error {
-	return runWithContext(context.Background(), sources, custom, outFile, buildDir, cacheDir, summaryPath, allowPartial, sortChunkBytes)
 }
 
 func runWithContext(parent context.Context, sources, custom, outFile, buildDir, cacheDir, summaryPath string, allowPartial bool, sortChunkBytes int64) error {
