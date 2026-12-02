@@ -3,6 +3,7 @@ package filter
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -31,7 +32,21 @@ type RuleSink func(string) error
 // accepted rules. The sink owns downstream storage, which allows the
 // production build to use an external sorter instead of a process-wide map
 // and full in-memory rule slice.
-func ReadFileToSink(input, rejectedPath string, sink RuleSink) (stats Stats, returnErr error) {
+func ReadFileToSink(input, rejectedPath string, sink RuleSink) (Stats, error) {
+	return ReadFileToSinkContext(context.Background(), input, rejectedPath, sink)
+}
+
+// ReadFileToSinkContext is ReadFileToSink with cooperative cancellation. It
+// checks ctx between input lines and once more at EOF, so a canceled build
+// stops parsing promptly instead of finishing a large source before sorting.
+// Any rejected-report records buffered before cancellation are still finalized.
+func ReadFileToSinkContext(ctx context.Context, input, rejectedPath string, sink RuleSink) (stats Stats, returnErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Stats{}, fmt.Errorf("read %s canceled: %w", input, err)
+	}
 	if sink == nil {
 		return Stats{}, fmt.Errorf("rule sink is nil")
 	}
@@ -92,7 +107,13 @@ func ReadFileToSink(input, rejectedPath string, sink RuleSink) (stats Stats, ret
 	// Leave room for the delimiter (and optional CRLF), then enforce the
 	// content limit after ScanLines has removed the line ending.
 	sc.Buffer(make([]byte, 64<<10), maxRuleLineBytes+2)
-	for lineNo := 1; sc.Scan(); lineNo++ {
+	for lineNo := 1; ; lineNo++ {
+		if err := ctx.Err(); err != nil {
+			return stats, fmt.Errorf("read %s canceled: %w", input, err)
+		}
+		if !sc.Scan() {
+			break
+		}
 		// Inspect the scanner's byte buffer directly. Comments and blank lines
 		// make up much of a typical list and are skipped without copying; a
 		// string is allocated only for lines that are actually normalized.
@@ -130,6 +151,9 @@ func ReadFileToSink(input, rejectedPath string, sink RuleSink) (stats Stats, ret
 	}
 	if err := sc.Err(); err != nil {
 		return stats, fmt.Errorf("scan %s: %w", input, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, fmt.Errorf("read %s canceled: %w", input, err)
 	}
 	return stats, nil
 }

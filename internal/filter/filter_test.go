@@ -1,6 +1,8 @@
 package filter
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -731,5 +733,36 @@ func TestFullyAnchoredURLRequiresEncodingLiteralDollar(t *testing.T) {
 	const encoded = "|https://example.com/price%24sale.js|"
 	if got, reason, ok := normalize(encoded); !ok || got != encoded || reason != "" {
 		t.Fatalf("normalize(%q) = %q, %q, %v; want unchanged accepted rule", encoded, got, reason, ok)
+	}
+}
+
+func TestReadFileToSinkContextStopsBetweenLinesAndCommitsPartialReport(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "in.txt")
+	rej := filepath.Join(dir, "rejected.txt")
+	input := "||unterminated.example\n||accepted.example^\n||later.example^\n"
+	if err := os.WriteFile(in, []byte(input), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stored := 0
+	stats, err := ReadFileToSinkContext(ctx, in, rej, func(string) error {
+		stored++
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReadFileToSinkContext error=%v, want context.Canceled", err)
+	}
+	if stats.Read != 2 || stats.Rejected != 1 || stored != 1 {
+		t.Fatalf("stats=%+v stored=%d, want 2 lines read, 1 rejected, and 1 stored", stats, stored)
+	}
+	report, readErr := os.ReadFile(rej)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(report), "# line\treason\trule\n") || !strings.Contains(string(report), "1\tunterminated-host-rule\t||unterminated.example\n") {
+		t.Fatalf("partial rejected report was not committed on cancellation: %q", report)
 	}
 }

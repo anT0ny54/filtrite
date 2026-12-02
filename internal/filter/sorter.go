@@ -3,6 +3,7 @@ package filter
 import (
 	"bufio"
 	"container/heap"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -102,6 +103,19 @@ func (s *ExternalSorter) Add(rule string) error {
 }
 
 func (s *ExternalSorter) Finish(output string) (result SortResult, err error) {
+	return s.FinishContext(context.Background(), output)
+}
+
+// FinishContext sorts and atomically publishes the generated rules unless ctx
+// is canceled before the publication boundary. The existing output is left
+// untouched when cancellation is observed.
+func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (result SortResult, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SortResult{}, err
+	}
 	if s == nil {
 		return SortResult{}, fmt.Errorf("external sorter is nil")
 	}
@@ -117,6 +131,9 @@ func (s *ExternalSorter) Finish(output string) (result SortResult, err error) {
 
 	if err := s.flushChunk(); err != nil {
 		return SortResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return SortResult{}, fmt.Errorf("sort canceled: %w", err)
 	}
 	if len(s.chunks) == 0 {
 		return SortResult{}, fmt.Errorf("no compatible rules generated")
@@ -143,14 +160,14 @@ func (s *ExternalSorter) Finish(output string) (result SortResult, err error) {
 	// duplicate count and could emit a rule twice.
 	chunks := s.chunks
 	for len(chunks) > maxMergeFanIn {
-		chunks, err = s.mergeRound(chunks, maxMergeFanIn)
+		chunks, err = s.mergeRound(ctx, chunks, maxMergeFanIn)
 		if err != nil {
 			return SortResult{}, err
 		}
 	}
 
 	w := bufio.NewWriterSize(tmp, 1<<20)
-	mergedRules, mergedDuplicates, err := mergeToWriter(chunks, w, true)
+	mergedRules, mergedDuplicates, err := mergeToWriterContext(ctx, chunks, w, true)
 	if err != nil {
 		return SortResult{}, err
 	}
@@ -170,6 +187,9 @@ func (s *ExternalSorter) Finish(output string) (result SortResult, err error) {
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		return SortResult{}, fmt.Errorf("set generated filter list permissions: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return SortResult{}, fmt.Errorf("sort canceled before publication: %w", err)
+	}
 	if err := os.Rename(tmpPath, output); err != nil {
 		return SortResult{}, fmt.Errorf("replace %s: %w", output, err)
 	}
@@ -181,9 +201,12 @@ func (s *ExternalSorter) Finish(output string) (result SortResult, err error) {
 // replacement chunk list. Consumed input chunks are removed immediately;
 // intermediate chunks are tracked on s.chunks so Finish's deferred cleanup
 // still removes them on any error path.
-func (s *ExternalSorter) mergeRound(chunks []string, fanIn int) ([]string, error) {
+func (s *ExternalSorter) mergeRound(ctx context.Context, chunks []string, fanIn int) ([]string, error) {
 	next := make([]string, 0, (len(chunks)+fanIn-1)/fanIn)
 	for start := 0; start < len(chunks); start += fanIn {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("sort canceled during merge: %w", err)
+		}
 		end := start + fanIn
 		if end > len(chunks) {
 			end = len(chunks)
@@ -195,7 +218,7 @@ func (s *ExternalSorter) mergeRound(chunks []string, fanIn int) ([]string, error
 			return nil, fmt.Errorf("create merge chunk: %w", err)
 		}
 		w := bufio.NewWriterSize(merged, 1<<20)
-		if _, _, err := mergeToWriter(group, w, false); err != nil {
+		if _, _, err := mergeToWriterContext(ctx, group, w, false); err != nil {
 			_ = merged.Close()
 			_ = os.Remove(merged.Name())
 			return nil, err
@@ -218,13 +241,16 @@ func (s *ExternalSorter) mergeRound(chunks []string, fanIn int) ([]string, error
 	return next, nil
 }
 
-// mergeToWriter k-way merges the sorted chunk files into w and returns the
-// number of rules written and duplicates collapsed. When dedupe is false the
-// output is a pure sort-merge (used for intermediate rounds, where
-// duplicates spanning groups must survive until the final pass). The caller
-// owns the chunk files: mergeToWriter opens and closes them but never
-// removes them.
-func mergeToWriter(chunks []string, w *bufio.Writer, dedupe bool) (rules int, duplicates int, err error) {
+// mergeToWriterContext k-way merges the sorted chunk files into w and returns
+// the number of rules written and duplicates collapsed. It checks ctx while
+// opening chunks and processing merged lines. When dedupe is false the output
+// is a pure sort-merge (used for intermediate rounds, where duplicates
+// spanning groups must survive until the final pass). The caller owns the
+// chunk files: this function opens and closes them but never removes them.
+func mergeToWriterContext(ctx context.Context, chunks []string, w *bufio.Writer, dedupe bool) (rules int, duplicates int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, fmt.Errorf("sort canceled during merge: %w", err)
+	}
 	files := make([]*os.File, len(chunks))
 	defer func() {
 		for _, f := range files {
@@ -236,6 +262,11 @@ func mergeToWriter(chunks []string, w *bufio.Writer, dedupe bool) (rules int, du
 
 	h := make(mergeHeap, 0, len(chunks))
 	for i, path := range chunks {
+		if i%16 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, fmt.Errorf("sort canceled during merge: %w", err)
+			}
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return 0, 0, fmt.Errorf("open sort chunk %s: %w", path, err)
@@ -253,11 +284,18 @@ func mergeToWriter(chunks []string, w *bufio.Writer, dedupe bool) (rules int, du
 	}
 
 	last := ""
+	iterations := 0
 	for h.Len() > 0 {
+		if iterations%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, fmt.Errorf("sort canceled during merge: %w", err)
+			}
+		}
+		iterations++
 		// Work on the heap root in place: replacing it and calling heap.Fix
 		// costs one sift-down instead of a Pop plus a Push per line.
 		line := h[0].line
-		if dedupe && rules > 0 && line == last {
+		if dedupe && line == last {
 			duplicates++
 		} else {
 			if err := writeLine(w, line); err != nil {

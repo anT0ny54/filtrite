@@ -1,6 +1,8 @@
 package filter
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +10,49 @@ import (
 	"strings"
 	"testing"
 )
+
+type cancelAfterErrChecksContext struct {
+	context.Context
+	cancel   context.CancelFunc
+	checks   int
+	cancelAt int
+}
+
+func (c *cancelAfterErrChecksContext) Err() error {
+	c.checks++
+	if c.checks == c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestExternalSorterFinishContextCancellationPreservesOutput(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "filters.txt")
+	const sentinel = "previous output\n"
+	if err := os.WriteFile(output, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sorter, err := NewExternalSorter(filepath.Join(dir, "sort"), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sorter.Add("||example.com^"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sorter.FinishContext(ctx, output); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FinishContext error=%v, want context.Canceled", err)
+	}
+	got, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("output changed after canceled sort: got %q, want %q", got, sentinel)
+	}
+}
 
 func TestExternalSorterMergesDeduplicatesAndGuardsBareDomains(t *testing.T) {
 	dir := t.TempDir()
@@ -217,5 +262,36 @@ func TestExternalSorterMergesBeyondFanInAndDeduplicatesAcrossGroups(t *testing.T
 		if lines[i-1] > lines[i] {
 			t.Fatalf("output is not sorted at line %d: %q > %q", i+1, lines[i-1], lines[i])
 		}
+	}
+}
+
+func TestExternalSorterCancelsDuringIntermediateMergeAndPreservesOutput(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "filters.txt")
+	const sentinel = "previous output\n"
+	if err := os.WriteFile(output, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sorter, err := NewExternalSorter(filepath.Join(dir, "sort"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxMergeFanIn+1; i++ {
+		if err := sorter.Add(fmt.Sprintf("||rule-%03d.example/path", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := &cancelAfterErrChecksContext{Context: baseCtx, cancel: cancel, cancelAt: 6}
+	if _, err := sorter.FinishContext(ctx, output); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FinishContext error=%v, want context.Canceled during merge", err)
+	}
+	got, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("output changed after canceled intermediate merge: got %q, want %q", got, sentinel)
 	}
 }
