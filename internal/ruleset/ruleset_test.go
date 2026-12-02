@@ -193,6 +193,49 @@ func TestConvertMissingConverterLeavesLogAndOutputUntouched(t *testing.T) {
 	}
 }
 
+type cancelOnSecondErrContext struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelOnSecondErrContext) Err() error {
+	c.checks++
+	if c.checks == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestConvertCancellationImmediatelyBeforePublicationPreservesOutput(t *testing.T) {
+	root := t.TempDir()
+	input := filepath.Join(root, "input.txt")
+	converter := filepath.Join(root, "converter.sh")
+	output := filepath.Join(root, "output.dat")
+	if err := os.WriteFile(input, []byte("||example.com^\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in --output_file=*) printf ruleset > \"${arg#--output_file=}\";; esac; done\n"
+	if err := os.WriteFile(converter, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const sentinel = "previous output\n"
+	if err := os.WriteFile(output, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseCtx, cancel := context.WithCancel(context.Background())
+	ctx := &cancelOnSecondErrContext{Context: baseCtx, cancel: cancel}
+
+	err := Convert(ctx, Options{Converter: converter, Input: input, Output: output})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Convert error=%v, want context.Canceled before publication", err)
+	}
+	got, readErr := os.ReadFile(output)
+	if readErr != nil || string(got) != sentinel {
+		t.Fatalf("output changed after late cancellation: got=%q err=%v", got, readErr)
+	}
+}
+
 func TestConvertCanceledContextLeavesLogAndOutputUntouched(t *testing.T) {
 	root := t.TempDir()
 	input := filepath.Join(root, "input.txt")

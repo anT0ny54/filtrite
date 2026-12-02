@@ -246,6 +246,9 @@ func Convert(ctx context.Context, o Options) error {
 	if err := os.Chmod(tmpPath, 0o644); err != nil {
 		return fmt.Errorf("set output permissions: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("converter canceled before publication: %w", err)
+	}
 	if err := os.Rename(tmpPath, o.Output); err != nil {
 		return fmt.Errorf("replace output %s: %w", o.Output, err)
 	}
