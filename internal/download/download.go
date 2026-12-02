@@ -66,6 +66,19 @@ func newClient(timeout time.Duration) *http.Client {
 }
 
 func URLsFromFile(path string) ([]string, error) {
+	return URLsFromFileContext(context.Background(), path)
+}
+
+// URLsFromFileContext parses a source manifest and checks ctx between lines,
+// so a canceled build does not have to finish scanning a large comment-heavy
+// manifest before it can stop.
+func URLsFromFileContext(ctx context.Context, path string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("read source list canceled: %w", err)
+	}
 	// Inspect before opening: opening a named pipe for reading can block until
 	// another process connects, but a source manifest must be a regular file.
 	info, err := os.Stat(path)
@@ -85,7 +98,13 @@ func URLsFromFile(path string) ([]string, error) {
 	urls := make([]string, 0, 32)
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 16<<10), 1<<20)
-	for lineNo := 1; sc.Scan(); lineNo++ {
+	for lineNo := 1; ; lineNo++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("read source list canceled: %w", err)
+		}
+		if !sc.Scan() {
+			break
+		}
 		// A UTF-8 BOM is valid only at the start of the file. ScanLines already
 		// strips a trailing CR from CRLF input; don't silently erase hidden
 		// characters from the beginning of later manifest entries.
@@ -136,6 +155,9 @@ func URLsFromFile(path string) ([]string, error) {
 		if len(urls) > MaxSources {
 			return nil, fmt.Errorf("more than %d sources", MaxSources)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("read source list canceled: %w", err)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read source list: %w", err)
@@ -197,8 +219,17 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 	missing := make([]job, 0, len(urls))
 	overflow := -1 // index of the first cached source that busts the budget
 	for i, rawURL := range urls {
+		if err := ctx.Err(); err != nil {
+			markResultsFailed(results, urls, err)
+			return results, err
+		}
 		if cacheDir != "" {
-			if path, n, ok := cachedFile(cacheDir, rawURL); ok {
+			path, n, ok, err := cachedFileContext(ctx, cacheDir, rawURL)
+			if err != nil {
+				markResultsFailed(results, urls, err)
+				return results, err
+			}
+			if ok {
 				// Cache accounting is single-threaded here; worker goroutines
 				// are started only after this scan completes.
 				results[i] = Result{URL: rawURL, Path: path, Bytes: n, Cached: true}
@@ -212,6 +243,12 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 			}
 		}
 		missing = append(missing, job{index: i, url: rawURL})
+	}
+	// Cancellation during a cache validation must abort before either returning
+	// a budget error or starting workers for sources that were not cached.
+	if err := ctx.Err(); err != nil {
+		markResultsFailed(results, urls, err)
+		return results, err
 	}
 	if overflow >= 0 {
 		// Entries that were not cached are never fetched on this path; mark
@@ -296,26 +333,65 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 	return results, nil
 }
 
-func cachedFile(cacheDir, rawURL string) (string, int64, bool) {
+func cachedFileContext(ctx context.Context, cacheDir, rawURL string) (string, int64, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, false, err
+	}
 	path := filepath.Join(cacheDir, SourceName(rawURL)+".txt")
 	// Cache entries are created as regular files via atomic rename. Use Lstat
 	// so a pre-existing symlink is never followed outside the configured cache.
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxSourceBytes {
-		if err == nil {
-			// Cache names are owned files. Remove invalid objects recursively so
-			// a stale non-empty directory at a cache filename cannot block the
-			// fresh download's atomic rename. RemoveAll removes symlinks itself
-			// rather than following their targets.
-			_ = os.RemoveAll(path)
+	if err != nil {
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return "", 0, false, cancelErr
 		}
-		return "", 0, false
+		if errors.Is(err, os.ErrNotExist) {
+			return "", 0, false, nil
+		}
+		return "", 0, false, fmt.Errorf("inspect cached source %q: %w", path, err)
 	}
-	if htmlError(path) {
-		_ = os.Remove(path)
-		return "", 0, false
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxSourceBytes {
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return "", 0, false, cancelErr
+		}
+		// Cache names are owned files. Remove invalid objects recursively so
+		// a stale non-empty directory at a cache filename cannot block the
+		// fresh download's atomic rename. RemoveAll removes symlinks itself
+		// rather than following their targets.
+		if err := os.RemoveAll(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", 0, false, fmt.Errorf("remove invalid cached source %q: %w", path, err)
+		}
+		return "", 0, false, nil
 	}
-	return path, info.Size(), true
+	isHTML, err := htmlErrorContext(ctx, path)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if isHTML {
+		if err := ctx.Err(); err != nil {
+			return "", 0, false, err
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", 0, false, fmt.Errorf("remove HTML cached source %q: %w", path, err)
+		}
+		return "", 0, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, false, err
+	}
+	return path, info.Size(), true, nil
+}
+
+func markResultsFailed(results []Result, urls []string, err error) {
+	for i := range results {
+		if results[i].URL == "" {
+			results[i].URL = urls[i]
+		}
+		results[i].Err = err
+	}
 }
 
 func get(ctx context.Context, c *http.Client, rawURL, dir string, retries int, budget *byteBudget) (string, int64, error) {
@@ -452,10 +528,20 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		return "", n, err
 	}
 	// Check the temp file before the rename so an HTML error page is never
-	// visible (or cached) under its final name.
-	if htmlError(tmpPath) {
+	// visible (or cached) under its final name. This can scan a long whitespace
+	// prefix, so keep it cancellable just like shared-cache validation.
+	isHTML, err := htmlErrorContext(ctx, tmpPath)
+	if err != nil {
+		refund()
+		return "", 0, err
+	}
+	if isHTML {
 		refund()
 		return "", 0, fmt.Errorf("HTML error page")
+	}
+	if err := ctx.Err(); err != nil {
+		refund()
+		return "", 0, err
 	}
 	if err := os.Rename(tmpPath, final); err != nil {
 		refund()
@@ -568,20 +654,14 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 		// returning (0, nil) without progress is treated as stalled instead of
 		// spinning forever.
 		var probe [1]byte
-		for {
-			n, err := r.r.Read(probe[:])
-			if n > 0 {
-				r.stalledReads = 0
-				return 0, ErrTooLarge
-			}
-			if err != nil {
-				r.stalledReads = 0
-				return 0, err
-			}
-			if err := r.noteReadProgress(n, err); err != nil {
-				return 0, err
-			}
+		n, err := r.r.Read(probe[:])
+		if n > 0 {
+			r.stalledReads = 0
+			return 0, ErrTooLarge
 		}
+		// Return (0, nil) to the caller when the probe makes no progress;
+		// io.Copy retries, and noteReadProgress bounds the consecutive retries.
+		return 0, r.noteReadProgress(n, err)
 	}
 
 	n, err := r.r.Read(p[:want])
@@ -596,24 +676,46 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 // htmlErrorPrefixes are the lower-case tags that mark an HTML error page.
 var htmlErrorPrefixes = [...][]byte{[]byte("<!doctype html"), []byte("<html"), []byte("<head"), []byte("<body")}
 
-func htmlError(path string) bool {
+func htmlErrorContext(ctx context.Context, path string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		return false, fmt.Errorf("open %q for HTML validation: %w", path, err)
 	}
 	defer f.Close()
 
 	// Skip a file-start BOM and leading Unicode whitespace incrementally.
 	// Unlike a fixed-size prefix buffer, this still detects an HTML error
 	// page padded with more than 4 KiB of whitespace, without reading or
-	// allocating the rest of a potentially large filter list.
+	// allocating the rest of a potentially large filter list. Poll the context
+	// periodically so a canceled cache or response check does not walk a full
+	// 50 MiB entry.
 	reader := bufio.NewReaderSize(f, 4096)
 	firstRune := true
 	var first byte
-	for {
+	for scanned := 0; ; scanned++ {
+		if scanned%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
 		r, _, err := reader.ReadRune()
 		if err != nil {
-			return false
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+			if errors.Is(err, io.EOF) {
+				return false, nil
+			}
+			return false, fmt.Errorf("read %q for HTML validation: %w", path, err)
 		}
 		if firstRune && r == '\uFEFF' {
 			firstRune = false
@@ -624,19 +726,28 @@ func htmlError(path string) bool {
 			continue
 		}
 		if r > unicode.MaxASCII {
-			return false
+			return false, ctx.Err()
 		}
 		first = byte(r)
 		break
 	}
 
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	var prefix [len("<!doctype html")]byte
 	prefix[0] = first
 	n := 1
 	for n < len(prefix) {
 		r, _, err := reader.ReadRune()
 		if err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+			return false, fmt.Errorf("read %q for HTML validation: %w", path, err)
 		}
 		if r > unicode.MaxASCII {
 			break
@@ -644,12 +755,15 @@ func htmlError(path string) bool {
 		prefix[n] = byte(r)
 		n++
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	for _, tag := range htmlErrorPrefixes {
 		if n >= len(tag) && bytes.EqualFold(prefix[:len(tag)], tag) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // drainBody discards a bounded prefix of resp.Body so the underlying

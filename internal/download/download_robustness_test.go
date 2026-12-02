@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -21,6 +22,39 @@ func (b *byteBudget) remainingBytes() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.remaining
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type cancelOnEOFReader struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelOnEOFReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.cancel()
+	}
+	return n, err
+}
+
+type cancelAfterErrContext struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int64
+	calls    atomic.Int64
+}
+
+func (c *cancelAfterErrContext) Err() error {
+	if c.calls.Add(1) >= c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Err()
 }
 
 // seedCache writes a small valid cache entry for every URL so AllWithCache
@@ -72,6 +106,111 @@ func TestAllWithCacheFullyCachedHonorsCanceledContext(t *testing.T) {
 	}
 	if len(res) != 0 {
 		t.Fatalf("results=%#v, want no results when already canceled at entry", res)
+	}
+}
+
+func TestAllWithCacheCancellationInterruptsLongCacheValidation(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "cache")
+	const sourceURL = "https://cache.example/large-whitespace.txt"
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(cacheDir, SourceName(sourceURL)+".txt")
+	content := strings.Repeat(" ", 1<<20) + "||cached.example^\n"
+	if err := os.WriteFile(cachePath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// AllWithCache checks the context at entry and before each cache item;
+	// cachedFileContext checks once before opening; htmlErrorContext polls
+	// every 4096 runes. Cancel during the whitespace scan, not at entry/exit.
+	ctx := &cancelAfterErrContext{Context: base, cancel: cancel, cancelAt: 5}
+	results, err := AllWithCache(ctx, []string{sourceURL}, filepath.Join(root, "out"), cacheDir, 1, 0, time.Second)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("AllWithCache error=%v, want context.Canceled during cache validation", err)
+	}
+	if len(results) != 1 || results[0].URL != sourceURL || !errors.Is(results[0].Err, context.Canceled) {
+		t.Fatalf("results=%#v, want one canceled result for %s", results, sourceURL)
+	}
+	if ctx.calls.Load() < ctx.cancelAt {
+		t.Fatalf("context Err calls=%d, want cancellation from the periodic cache scan", ctx.calls.Load())
+	}
+}
+
+func TestGetOnceCancellationDuringResponseValidationRefundsBudget(t *testing.T) {
+	root := t.TempDir()
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := cancelOnEOFReader{
+		Reader: strings.NewReader(strings.Repeat(" ", 1<<20)),
+		cancel: cancel,
+	}
+	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        make(http.Header),
+			Body:          io.NopCloser(body),
+			ContentLength: 1 << 20,
+			Request:       req,
+		}, nil
+	})}
+	budget := newByteBudget(MaxTotalBytes)
+
+	path, n, err := getOnce(base, client, "https://example.test/list.txt", root, budget)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("getOnce error=%v, want context.Canceled during response validation", err)
+	}
+	if path != "" || n != 0 {
+		t.Fatalf("getOnce path=%q bytes=%d, want no published response", path, n)
+	}
+	if got := budget.remainingBytes(); got != MaxTotalBytes {
+		t.Fatalf("remaining budget=%d, want full refund %d", got, MaxTotalBytes)
+	}
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("temporary response files left after cancellation: %v", entries)
+	}
+}
+
+func TestGetOnceLateCancellationBeforeCachePublicationRefundsBudget(t *testing.T) {
+	root := t.TempDir()
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const bodyText = "plain text response\n"
+	ctx := &cancelAfterErrContext{Context: base, cancel: cancel, cancelAt: 4}
+	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        make(http.Header),
+			Body:          io.NopCloser(strings.NewReader(bodyText)),
+			ContentLength: int64(len(bodyText)),
+			Request:       req,
+		}, nil
+	})}
+	budget := newByteBudget(MaxTotalBytes)
+
+	path, n, err := getOnce(ctx, client, "https://example.test/late-cancel.txt", root, budget)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("getOnce error=%v, want cancellation at cache publication boundary", err)
+	}
+	if path != "" || n != 0 {
+		t.Fatalf("getOnce path=%q bytes=%d, want no published response", path, n)
+	}
+	if got := budget.remainingBytes(); got != MaxTotalBytes {
+		t.Fatalf("remaining budget=%d, want full refund %d", got, MaxTotalBytes)
+	}
+	entries, readErr := os.ReadDir(root)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("temporary response files left after cancellation: %v", entries)
 	}
 }
 
@@ -429,9 +568,15 @@ func TestBudgetReaderStalledReaderAtExhaustedBudgetFails(t *testing.T) {
 	budget := newByteBudget(0)
 	zr := &zeroReader{}
 	r := &budgetReader{r: zr, budget: budget}
-	_, err := r.Read(make([]byte, 8))
+	var err error
+	for i := 0; i < maxConsecutiveEmptyReads; i++ {
+		_, err = r.Read(make([]byte, 8))
+		if i < maxConsecutiveEmptyReads-1 && err != nil {
+			t.Fatalf("probe read %d: err=%v, want (0, nil) before the stall limit", i+1, err)
+		}
+	}
 	if err == nil || errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), "stalled") {
-		t.Fatalf("err=%v, want a stalled-reader error", err)
+		t.Fatalf("terminal probe error=%v, want a stalled-reader error", err)
 	}
 	if zr.calls == 0 || zr.calls > 200 {
 		t.Fatalf("probe calls=%d, want a small bounded number", zr.calls)
@@ -591,6 +736,25 @@ func TestCachedDirectoryEntryIsDiscardedAndRedownloaded(t *testing.T) {
 	}
 }
 
+func TestCachedFilePropagatesInspectionErrors(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(cachePath, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, ok, err := cachedFileContext(context.Background(), cachePath, "https://cache.example/list.txt")
+	if ok {
+		t.Fatal("cachedFileContext accepted a cache entry below a non-directory parent")
+	}
+	if err == nil || !strings.Contains(err.Error(), "inspect cached source") {
+		t.Fatalf("cachedFileContext error=%v, want propagated cache inspection error", err)
+	}
+	if !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("cachedFileContext error=%v, want errors.Is(ENOTDIR)", err)
+	}
+}
+
 func TestCachedFileRejectsSymlink(t *testing.T) {
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "cache")
@@ -607,7 +771,9 @@ func TestCachedFileRejectsSymlink(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	if _, _, ok := cachedFile(cacheDir, sourceURL); ok {
+	if _, _, ok, err := cachedFileContext(context.Background(), cacheDir, sourceURL); err != nil {
+		t.Fatalf("cache validation error=%v", err)
+	} else if ok {
 		t.Fatal("symlink cache entry was accepted")
 	}
 	if _, err := os.Lstat(entry); !os.IsNotExist(err) {

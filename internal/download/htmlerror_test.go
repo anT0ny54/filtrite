@@ -1,6 +1,8 @@
 package download
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,12 +34,19 @@ func TestHTMLErrorDetection(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tt.body), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if got := htmlError(path); got != tt.want {
-				t.Fatalf("htmlError(%q)=%v, want %v", tt.body, got, tt.want)
+			got, err := htmlErrorContext(context.Background(), path)
+			if err != nil {
+				t.Fatalf("htmlErrorContext(%q) error=%v", tt.body, err)
+			}
+			if got != tt.want {
+				t.Fatalf("htmlErrorContext(%q)=%v, want %v", tt.body, got, tt.want)
 			}
 		})
 	}
-	if htmlError(filepath.Join(dir, "missing")) {
-		t.Fatal("missing file reported as HTML error")
+	if got, err := htmlErrorContext(context.Background(), filepath.Join(dir, "missing")); got || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file validation=(%v, %v), want an os.ErrNotExist error", got, err)
+	}
+	if got, err := htmlErrorContext(context.Background(), dir); got || err == nil {
+		t.Fatalf("directory validation=(%v, %v), want a read error", got, err)
 	}
 }

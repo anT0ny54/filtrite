@@ -53,6 +53,32 @@ func TestRepositorySourceManifestIsValid(t *testing.T) {
 	}
 }
 
+func TestURLsFromFileContextStopsBetweenLines(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sources.txt")
+	input := "# first comment\nhttps://first.example/list.txt\nhttps://second.example/list.txt\n"
+	if err := os.WriteFile(path, []byte(input), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The parser checks once on entry and before each scan. Cancel at the
+	// second loop check, after the comment line has been consumed but before
+	// the first URL is parsed.
+	ctx := &cancelAfterErrContext{Context: base, cancel: cancel, cancelAt: 3}
+	urls, err := URLsFromFileContext(ctx, path)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("URLsFromFileContext error=%v, want context.Canceled", err)
+	}
+	if len(urls) != 0 {
+		t.Fatalf("URLsFromFileContext returned %v after cancellation, want no partial manifest", urls)
+	}
+	if ctx.calls.Load() < ctx.cancelAt {
+		t.Fatalf("context Err calls=%d, want cancellation between lines", ctx.calls.Load())
+	}
+}
+
 func TestURLsFromFileRejectsInvalidSource(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sources.txt")
