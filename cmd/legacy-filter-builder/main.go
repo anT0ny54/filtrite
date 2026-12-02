@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"filtrite/internal/download"
@@ -26,14 +28,29 @@ func main() {
 	allowPartial := flag.Bool("allow-partial", false, "continue when one or more source downloads fail")
 	sortChunkBytes := flag.Int64("sort-chunk-bytes", filter.DefaultSortChunkBytes, "maximum in-memory sorter chunk size in bytes")
 	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := runWithContext(ctx, *sources, *custom, *output, *buildDir, *cacheDir, *summary, *allowPartial, *sortChunkBytes)
+	stop()
 	// run() and filter.NewExternalSorter share one policy: a non-positive
 	// --sort-chunk-bytes is an error, never silently coerced to the default.
-	if err := run(*sources, *custom, *output, *buildDir, *cacheDir, *summary, *allowPartial, *sortChunkBytes); err != nil {
+	if err != nil {
 		log.Fatal(err)
 	}
 }
 
 func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allowPartial bool, sortChunkBytes int64) error {
+	return runWithContext(context.Background(), sources, custom, outFile, buildDir, cacheDir, summaryPath, allowPartial, sortChunkBytes)
+}
+
+func runWithContext(parent context.Context, sources, custom, outFile, buildDir, cacheDir, summaryPath string, allowPartial bool, sortChunkBytes int64) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	// A canceled command must not remove an old success summary or create
+	// staging directories before it has a chance to stop the download work.
+	if err := parent.Err(); err != nil {
+		return fmt.Errorf("source download canceled: %w", err)
+	}
 	if sortChunkBytes <= 0 {
 		return fmt.Errorf("sort chunk size must be positive")
 	}
@@ -49,7 +66,7 @@ func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allow
 	if summaryPath != "" && strings.TrimSpace(summaryPath) == "" {
 		return fmt.Errorf("summary path must be empty or a non-blank path")
 	}
-	urls, err := download.URLsFromFile(sources)
+	urls, err := download.URLsFromFileContext(parent, sources)
 	if err != nil {
 		return err
 	}
@@ -69,6 +86,9 @@ func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allow
 	// caller could accidentally make a report overwrite a manifest or output.
 	if err := rejectAliasedBuilderPaths(sources, custom, outFile, buildDir, cacheDir, summaryPath, urls); err != nil {
 		return err
+	}
+	if err := parent.Err(); err != nil {
+		return fmt.Errorf("source download canceled: %w", err)
 	}
 	// Clear the previous success summary only after all input and generated
 	// report paths are known and verified not to collide.
@@ -91,9 +111,12 @@ func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allow
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
 	results, downloadErr := download.AllWithCache(ctx, urls, downloadDir, cacheDir, download.DefaultWorkers, download.DefaultRetries, download.DefaultTimeout)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("source download canceled: %w", err)
+	}
 	successful, cached := 0, 0
 	var totalBytes int64
 	for _, result := range results {
@@ -158,20 +181,23 @@ func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allow
 		if r.Err != nil {
 			continue
 		}
-		st, err := filter.ReadFileToSink(r.Path, rejectedReportPath(buildDir, r.URL), sorter.Add)
+		st, err := filter.ReadFileToSinkContext(ctx, r.Path, rejectedReportPath(buildDir, r.URL), sorter.Add)
 		if err != nil {
 			return err
 		}
 		accumulate(st)
 	}
 	if custom != "" && customInfo.Size() > 0 {
-		st, err := filter.ReadFileToSink(custom, filepath.Join(buildDir, "rejected-custom.txt"), sorter.Add)
+		st, err := filter.ReadFileToSinkContext(ctx, custom, filepath.Join(buildDir, "rejected-custom.txt"), sorter.Add)
 		if err != nil {
 			return err
 		}
 		accumulate(st)
 	}
-	result, err := sorter.Finish(outFile)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("source download canceled: %w", err)
+	}
+	result, err := sorter.FinishContext(ctx, outFile)
 	if err != nil {
 		return err
 	}
@@ -199,10 +225,11 @@ func run(sources, custom, outFile, buildDir, cacheDir, summaryPath string, allow
 	}
 
 	// Machine-readable summary for build tooling (build.sh consumes this
-	// instead of scraping the human-readable stdout line above). Written
-	// only after a fully successful build so a failed build can never leave
-	// stale counters behind. Besides the source counters it carries
-	// rule-effectiveness totals for measuring list quality.
+	// instead of scraping the human-readable stdout line above). FinishContext
+	// has already checked cancellation immediately before atomically publishing
+	// the output. Treat that rename as the commit point: a cancellation arriving
+	// afterward must not report failure while leaving the new output published
+	// and its summary missing.
 	if summaryPath != "" {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "sources_configured=%d\n", len(urls))
@@ -321,9 +348,6 @@ func rejectAliasedBuilderPaths(sources, custom, outFile, buildDir, cacheDir, sum
 		if statErrs[i] != nil && !os.IsNotExist(statErrs[i]) {
 			return fmt.Errorf("stat %s path %q: %w", paths[i].name, paths[i].path, statErrs[i])
 		}
-	}
-	if statErrs[0] == nil && !infos[0].Mode().IsRegular() {
-		return fmt.Errorf("source manifest %q is not a regular file", sources)
 	}
 	for i := 0; i < len(paths); i++ {
 		for j := i + 1; j < len(paths); j++ {

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,110 @@ import (
 
 	"filtrite/internal/filter"
 )
+
+type cancelAfterOutputPublicationContext struct {
+	context.Context
+	cancel       context.CancelFunc
+	outputPath   string
+	previousText string
+}
+
+func (c *cancelAfterOutputPublicationContext) Err() error {
+	if output, err := os.ReadFile(c.outputPath); err == nil && string(output) != c.previousText {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestRunWithCanceledContextLeavesExistingFilesUntouched(t *testing.T) {
+	dir := t.TempDir()
+	sources := filepath.Join(dir, "sources.txt")
+	buildDir := filepath.Join(dir, "work")
+	summary := filepath.Join(buildDir, "build-summary.env")
+	output := filepath.Join(dir, "filters.txt")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sources, []byte("https://example.com/list.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const summarySentinel = "previous success summary\n"
+	const outputSentinel = "previous filter output\n"
+	if err := os.WriteFile(summary, []byte(summarySentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(output, []byte(outputSentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := runWithContext(ctx, sources, "", output, buildDir, filepath.Join(dir, "cache"), summary, false, filter.DefaultSortChunkBytes)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runWithContext error=%v, want context.Canceled", err)
+	}
+	if got, readErr := os.ReadFile(summary); readErr != nil || string(got) != summarySentinel {
+		t.Fatalf("summary changed for canceled build: got=%q err=%v", got, readErr)
+	}
+	if got, readErr := os.ReadFile(output); readErr != nil || string(got) != outputSentinel {
+		t.Fatalf("output changed for canceled build: got=%q err=%v", got, readErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "cache")); !os.IsNotExist(statErr) {
+		t.Fatalf("cache directory was created for canceled build: stat=%v", statErr)
+	}
+}
+
+func TestRunCompletesSummaryWhenCancellationOccursAfterOutputPublication(t *testing.T) {
+	dir := t.TempDir()
+	sources := filepath.Join(dir, "sources.txt")
+	buildDir := filepath.Join(dir, "work")
+	cacheDir := filepath.Join(dir, "cache")
+	output := filepath.Join(dir, "filters.txt")
+	summary := filepath.Join(buildDir, "build-summary.env")
+	const sourceURL = "https://cached.example/list.txt"
+	if err := os.WriteFile(sources, []byte(sourceURL+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(sourceURL))
+	cachePath := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
+	if err := os.WriteFile(cachePath, []byte("||cached.example^\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const previousOutput = "previous output\n"
+	if err := os.WriteFile(output, []byte(previousOutput), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &cancelAfterOutputPublicationContext{
+		Context:      baseCtx,
+		cancel:       cancel,
+		outputPath:   output,
+		previousText: previousOutput,
+	}
+	if err := runWithContext(ctx, sources, "", output, buildDir, cacheDir, summary, false, filter.DefaultSortChunkBytes); err != nil {
+		t.Fatalf("runWithContext error=%v, want committed build success", err)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("test context did not cancel after observing the published output")
+	}
+	if got, err := os.ReadFile(output); err != nil || string(got) != "||cached.example^$third-party\n" {
+		t.Fatalf("published output=%q err=%v", got, err)
+	}
+	gotSummary, err := os.ReadFile(summary)
+	if err != nil {
+		t.Fatalf("build summary missing after output publication: %v", err)
+	}
+	for _, want := range []string{"sources_configured=1\n", "sources_succeeded=1\n", "sources_cached=1\n", "rules_output=1\n"} {
+		if !strings.Contains(string(gotSummary), want) {
+			t.Fatalf("build summary %q missing %q", gotSummary, want)
+		}
+	}
+}
 
 func TestRunFailsOnPartialSourceDownloadsByDefault(t *testing.T) {
 	dir := t.TempDir()
