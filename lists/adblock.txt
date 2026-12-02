@@ -2,7 +2,7 @@
 #
 # One HTTPS URL per line; blank lines and lines starting with # are ignored.
 # Each URL must be plain HTTPS with no embedded credentials (see
-# internal/download.URLsFromFile for the exact validation rules).
+# internal/download.URLsFromFileContext for the exact validation rules).
 #
 # Basic Adblock
 https://filters.adtidy.org/extension/ublock/filters/101_optimized.txt
