@@ -73,9 +73,6 @@ func rejectAliasedPaths(input, output, converter, logPath string) error {
 }
 
 func Convert(ctx context.Context, o Options) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if strings.TrimSpace(o.Converter) == "" {
 		return fmt.Errorf("converter is empty")
 	}
