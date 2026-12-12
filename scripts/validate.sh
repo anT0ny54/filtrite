@@ -93,10 +93,9 @@ BEGIN{bad=0}
   }
 
   # Fully anchored URLs need their own checks before the early exit: validate
-  # scheme, URL character set, percent escapes, authority, and hostname. The
-  # URL character class is the single source of truth shared with
-  # anchoredURLChars in internal/filter/filter.go; both sides must stay
-  # identical so the Go stage can never emit a rule this validator rejects.
+  # scheme, URL character set, percent escapes, authority, and hostname.
+  # This shell character class mirrors anchoredURLChars in
+  # internal/filter/filter.go. Keep the two definitions synchronized.
   if(line~/^@@\|https?:\/\// || line~/^\|https?:\/\//){
     url=line
     if(url~/^@@\|/) url=substr(url,4)

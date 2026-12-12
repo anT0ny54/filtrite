@@ -384,6 +384,36 @@ new_fixture bad-checksum
 run_expect_failure 'CONVERTER_SHA256 must contain exactly 64 hexadecimal characters' env CONVERTER_SHA256=invalid
 assert_generated_sentinels_preserved
 
+# A checksum pin must force the download/preflight path even when a valid
+# cached converter exists; an invalid pin must not be silently ignored.
+new_fixture bad-checksum-with-cached-converter
+mkdir -p "$repo/deps"
+printf 'cached converter placeholder\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+run_expect_failure 'CONVERTER_SHA256 must contain exactly 64 hexadecimal characters' env CONVERTER_SHA256=invalid
+assert_generated_sentinels_preserved
+
+# A valid pin also forces refresh of an otherwise-valid cache and therefore
+# validates the download URL before removing previous build outputs.
+new_fixture pinned-cache-invalid-url
+mkdir -p "$repo/deps"
+printf 'cached converter placeholder\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+run_expect_failure 'CONVERTER_URL must be a non-empty HTTPS URL' \
+  env CONVERTER_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa CONVERTER_URL=http://example.com/converter.zip
+assert_generated_sentinels_preserved
+
+# Replacing a converter cache entry must not truncate an external hard link.
+new_fixture pinned-cache-hardlink
+mkdir -p "$repo/deps"
+printf 'external converter data\n' >"$work/pinned-external-converter"
+ln "$work/pinned-external-converter" "$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+run_expect_failure 'cached converter has multiple hard links and cannot be safely refreshed' \
+  env CONVERTER_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+assert_generated_sentinels_preserved
+[[ "$(cat "$work/pinned-external-converter")" == 'external converter data' ]]
+
 new_fixture bad-size-limit
 run_expect_failure 'MAX_RULESET_BYTES must be a positive decimal integer' env MAX_RULESET_BYTES=0
 assert_generated_sentinels_preserved
@@ -391,5 +421,101 @@ assert_generated_sentinels_preserved
 new_fixture old-go-patch
 FAKE_GO_VERSION=go1.27.4 run_expect_failure 'Go 1.27.5 or newer is required'
 assert_generated_sentinels_preserved
+
+# A pinned cache refresh verifies the downloaded archive and atomically
+# replaces a cached symlink without modifying its external target. Fake curl
+# and unzip keep this path deterministic and fully offline.
+cat >"$fakebin/curl" <<'CURL'
+#!/usr/bin/env bash
+out=''
+while (($#)); do
+  if [[ "$1" == --output ]]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+[[ -n "$out" ]] || exit 2
+printf 'mock archive payload' >"$out"
+CURL
+cat >"$fakebin/unzip" <<'UNZIP'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -Z1) printf 'nested/ruleset_converter\n' ;;
+  -p) printf 'mock converter binary\n' ;;
+  *) printf 'unexpected fake unzip invocation: %s\n' "$*" >&2; exit 2 ;;
+esac
+UNZIP
+chmod +x "$fakebin/curl" "$fakebin/unzip"
+archive_sha256="$(printf 'mock archive payload' | sha256sum | awk '{print $1}')"
+
+new_fixture pinned-cache-checksum-mismatch
+mkdir -p "$repo/deps"
+printf 'old cached converter\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+printf 'keep release summary\n' >"$repo/build/release-summary.md"
+run_expect_failure 'converter archive checksum mismatch' \
+  env CONVERTER_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa CONVERTER_URL=https://example.com/converter.zip
+assert_generated_sentinels_preserved
+[[ "$(cat "$repo/deps/ruleset_converter")" == 'old cached converter' ]]
+[[ "$(cat "$repo/build/release-summary.md")" == 'keep release summary' ]]
+
+# A failed network request must also leave the previous generated outputs,
+# release summary, and cached converter untouched.
+cp "$fakebin/curl" "$fakebin/curl-success"
+cat >"$fakebin/curl" <<'CURL_FAIL'
+#!/usr/bin/env bash
+printf 'simulated converter download failure\n' >&2
+exit 22
+CURL_FAIL
+chmod +x "$fakebin/curl"
+new_fixture pinned-cache-download-failure
+mkdir -p "$repo/deps"
+printf 'old cached converter\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+printf 'keep release summary\n' >"$repo/build/release-summary.md"
+run_expect_failure 'simulated converter download failure' \
+  env CONVERTER_SHA256="$archive_sha256" CONVERTER_URL=https://example.com/converter.zip
+assert_generated_sentinels_preserved
+[[ "$(cat "$repo/deps/ruleset_converter")" == 'old cached converter' ]]
+[[ "$(cat "$repo/build/release-summary.md")" == 'keep release summary' ]]
+mv "$fakebin/curl-success" "$fakebin/curl"
+
+# An archive extraction failure must happen before prior generated output is
+# cleaned, and must leave the old converter cache entry untouched.
+cp "$fakebin/unzip" "$fakebin/unzip-success"
+cat >"$fakebin/unzip" <<'UNZIP_FAIL'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -Z1) printf 'nested/ruleset_converter\n' ;;
+  -p) printf 'simulated converter extraction failure\n' >&2; exit 3 ;;
+  *) exit 2 ;;
+esac
+UNZIP_FAIL
+chmod +x "$fakebin/unzip"
+new_fixture pinned-cache-extraction-failure
+mkdir -p "$repo/deps"
+printf 'old cached converter\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+printf 'keep release summary\n' >"$repo/build/release-summary.md"
+run_expect_failure 'simulated converter extraction failure' \
+  env CONVERTER_SHA256="$archive_sha256" CONVERTER_URL=https://example.com/converter.zip
+assert_generated_sentinels_preserved
+[[ "$(cat "$repo/deps/ruleset_converter")" == 'old cached converter' ]]
+[[ "$(cat "$repo/build/release-summary.md")" == 'keep release summary' ]]
+mv "$fakebin/unzip-success" "$fakebin/unzip"
+
+new_fixture pinned-cache-symlink-replacement
+mkdir -p "$repo/deps"
+printf 'external cached converter target\n' >"$work/pinned-external-converter"
+chmod +x "$work/pinned-external-converter"
+ln -s "$work/pinned-external-converter" "$repo/deps/ruleset_converter"
+run_expect_failure 'GO_BUILD_GOTOOLCHAIN=local' \
+  env CONVERTER_SHA256="$archive_sha256" CONVERTER_URL=https://example.com/converter.zip
+[[ -f "$repo/deps/ruleset_converter" && ! -L "$repo/deps/ruleset_converter" && -x "$repo/deps/ruleset_converter" ]]
+[[ "$(stat -c '%a' -- "$repo/deps/ruleset_converter")" == '700' ]]
+[[ "$(cat "$repo/deps/ruleset_converter")" == 'mock converter binary' ]]
+[[ "$(cat "$work/pinned-external-converter")" == 'external cached converter target' ]]
 
 printf 'OK: build preflight regression tests passed (%d cases)\n' "$case_count"
