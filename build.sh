@@ -407,11 +407,17 @@ valid_ipv6_literal() {
   fi
 }
 
+# An explicit archive pin must apply to the converter used by this build,
+# not merely to a future cache miss. Force a fresh download whenever the pin is
+# set; otherwise a previously cached, unverified executable could bypass it.
 converter_needs_download=0
-if [[ ! -f "$converter_bin" || ! -x "$converter_bin" || ! -s "$converter_bin" ]]; then
+if [[ -n "${CONVERTER_SHA256:-}" || ! -f "$converter_bin" || ! -x "$converter_bin" || ! -s "$converter_bin" ]]; then
   converter_needs_download=1
-  if [[ -e "$converter_bin" ]]; then
-    converter_link_count="$(stat -Lc '%h' -- "$converter_bin")" || {
+  # The installation below atomically replaces the directory entry. A regular
+  # hard-linked cache file is rejected so a refresh cannot leave an unexpected
+  # external alias; a symlink leaf is replaced, never followed.
+  if [[ -e "$converter_bin" && ! -L "$converter_bin" ]]; then
+    converter_link_count="$(stat -c '%h' -- "$converter_bin")" || {
       printf 'ERROR: unable to inspect cached converter links: %s\n' "$converter_bin" >&2
       exit 1
     }
@@ -502,16 +508,13 @@ if [[ ! -f "$converter_bin" || ! -x "$converter_bin" || ! -s "$converter_bin" ]]
   fi
 fi
 
-# Generated output is rebuilt from scratch so removed lists/rules never linger.
-rm -rf filters dist build/work build/source-cache
-mkdir -p deps filters dist build/work build/source-cache
-
-# Release description generated automatically from successful builds.
-: > build/release-summary.md
-
+# Refresh the converter before cleanup. A failed download, checksum check, or
+# extraction must not destroy the last successful generated artifacts.
 if (( converter_needs_download )); then
+  mkdir -p -- deps
   tmp="$(mktemp)"
-  trap 'rm -f "$tmp"' EXIT
+  converter_tmp=""
+  trap 'rm -f -- "$tmp"; if [[ -n "$converter_tmp" ]]; then rm -f -- "$converter_tmp"; fi' EXIT
 
   curl \
     --fail \
@@ -535,26 +538,43 @@ if (( converter_needs_download )); then
       }
   fi
 
-  # -j: accept the binary at the archive root or inside a sub-directory, but
-  # fail loudly if the archive ever ships more than one matching binary.
+  # Accept the binary at the archive root or inside a sub-directory, but fail
+  # loudly if the archive ever ships more than one matching binary.
   mapfile -t converter_entries < <(unzip -Z1 "$tmp" '*ruleset_converter')
   (( ${#converter_entries[@]} == 1 )) || {
     echo "ERROR: expected exactly one ruleset_converter in converter archive, found ${#converter_entries[@]}" >&2
     exit 1
   }
-  unzip -oqj "$tmp" "${converter_entries[0]}" -d deps
-  [[ -f "$converter_bin" && ! -L "$converter_bin" && -s "$converter_bin" ]] || {
+
+  # Extract to a fresh file in deps and atomically replace the cache entry. In
+  # particular, do not let unzip follow an existing converter symlink outside
+  # deps when an explicit pin forces a refresh.
+  converter_tmp="$(mktemp deps/.ruleset_converter.XXXXXX)"
+  unzip -p "$tmp" "${converter_entries[0]}" >"$converter_tmp"
+  [[ -f "$converter_tmp" && ! -L "$converter_tmp" && -s "$converter_tmp" ]] || {
     echo "ERROR: converter archive did not produce a non-empty regular file" >&2
     exit 1
   }
-  chmod +x "$converter_bin"
+  chmod 700 -- "$converter_tmp"
+  mv -fT -- "$converter_tmp" "$converter_bin"
+  converter_tmp=""
+  [[ -f "$converter_bin" && ! -L "$converter_bin" && -s "$converter_bin" ]] || {
+    echo "ERROR: refreshed converter is not a non-empty regular file" >&2
+    exit 1
+  }
 
   # The EXIT trap only covers this download block; disarm it here instead of
   # leaking it to the end of the script.
   trap - EXIT
-  rm -f "$tmp"
+  rm -f -- "$tmp"
 fi
 
+# Generated output is rebuilt from scratch so removed lists/rules never linger.
+rm -rf filters dist build/work build/source-cache
+mkdir -p filters dist build/work build/source-cache
+
+# Release description generated automatically from successful builds.
+: > build/release-summary.md
 # Build both helpers concurrently. Go's build cache still compiles the
 # shared internal packages only once, and linking two small binaries in
 # parallel beats building them back to back. Both exit statuses are
