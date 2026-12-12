@@ -207,13 +207,9 @@ func normalize(line string) (string, string, bool) {
 			}
 		}
 	}
-	if len(line) >= 2 && line[0] == '/' && line[len(line)-1] == '/' {
-		return "", "regex-filter", false
-	}
-	if len(line) >= 8 && strings.EqualFold(line[:8], "[adblock") {
-		return "", "metadata", false
-	}
-
+	// Strip the exception prefix before the regex and metadata checks, so that
+	// "@@/regex/" and "@@[Adblock ...]" report their specific reasons instead of
+	// falling through to a generic exception or whitespace rejection.
 	exception := false
 	if strings.HasPrefix(line, "@@") {
 		exception = true
@@ -221,6 +217,12 @@ func normalize(line string) (string, string, bool) {
 		if line == "" {
 			return "", "unsupported-exception-rule", false
 		}
+	}
+	if len(line) >= 2 && line[0] == '/' && line[len(line)-1] == '/' {
+		return "", "regex-filter", false
+	}
+	if len(line) >= 8 && strings.EqualFold(line[:8], "[adblock") {
+		return "", "metadata", false
 	}
 
 	// Hosts-file records legitimately contain a separator; only accept the
@@ -349,9 +351,9 @@ func normalizeNetwork(line string, exception bool) (string, string, bool) {
 	return "", "", false
 }
 
-// anchoredURLChars is the single source of truth for the printable-ASCII
-// character subset allowed in anchored-URL tails. scripts/validate.sh checks
-// generated output against the identical set; keep both sides in sync.
+// anchoredURLChars is the canonical Go-side set of printable-ASCII
+// characters allowed in anchored-URL tails. scripts/validate.sh maintains a
+// separate mirror for generated-output checks; keep that mirror in sync.
 const anchoredURLChars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!&()*+,;=:@%/?#-"
 
 var anchoredURLCharSet = func() [utf8.RuneSelf]bool {

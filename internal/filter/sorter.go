@@ -138,12 +138,19 @@ func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (resu
 		return SortResult{}, fmt.Errorf("create output directory: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(outDir, ".filters.tmp-*")
+	tmp, err := os.CreateTemp(outDir, "."+filepath.Base(output)+".tmp-*")
 	if err != nil {
 		return SortResult{}, err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	// Remove the temporary file on every failure path. Once it has been renamed
+	// onto output it no longer exists under tmpPath, so skip the second removal.
+	tmpPublished := false
+	defer func() {
+		if !tmpPublished {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	defer tmp.Close() // no-op after the explicit Close below; covers early error returns
 
 	// Merge in bounded rounds until few enough chunks remain for the final
@@ -186,6 +193,7 @@ func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (resu
 	if err := os.Rename(tmpPath, output); err != nil {
 		return SortResult{}, fmt.Errorf("replace %s: %w", output, err)
 	}
+	tmpPublished = true
 	return result, nil
 }
 

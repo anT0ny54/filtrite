@@ -295,3 +295,67 @@ func TestExternalSorterCancelsDuringIntermediateMergeAndPreservesOutput(t *testi
 		t.Fatalf("output changed after canceled intermediate merge: got %q, want %q", got, sentinel)
 	}
 }
+
+// Temporary publication files are named after the destination and must never
+// survive: after a successful publish, or after a failed rename, the directory
+// must contain only the expected entries.
+func TestExternalSorterTemporaryFileNamedAfterOutputAndNeverLeaked(t *testing.T) {
+	leftoverTemps := func(t *testing.T, dir string) []string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				left = append(left, e.Name())
+			}
+		}
+		return left
+	}
+
+	t.Run("successful publish", func(t *testing.T) {
+		dir := t.TempDir()
+		output := filepath.Join(dir, "adblock.txt")
+		sorter, err := NewExternalSorter(filepath.Join(dir, "sort"), 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sorter.Add("||example.com/path"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sorter.FinishContext(context.Background(), output); err != nil {
+			t.Fatal(err)
+		}
+		if left := leftoverTemps(t, dir); len(left) != 0 {
+			t.Fatalf("temporary files left after publish: %v", left)
+		}
+		if got, err := os.ReadFile(output); err != nil || string(got) != "||example.com/path\n" {
+			t.Fatalf("output=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("failed rename removes temporary file", func(t *testing.T) {
+		dir := t.TempDir()
+		// A directory at the destination makes the final rename fail after the
+		// temporary file has been fully written and closed.
+		output := filepath.Join(dir, "adblock.txt")
+		if err := os.Mkdir(output, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sorter, err := NewExternalSorter(filepath.Join(dir, "sort"), 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sorter.Add("||example.com/path"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sorter.FinishContext(context.Background(), output); err == nil {
+			t.Fatal("FinishContext succeeded although the destination is a directory")
+		}
+		if left := leftoverTemps(t, dir); len(left) != 0 {
+			t.Fatalf("temporary files left after failed publish: %v", left)
+		}
+	})
+}
