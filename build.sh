@@ -26,22 +26,132 @@ command -v awk >/dev/null || {
 
 # Use the installed toolchain for this check so an unavailable auto-download
 # cannot fail after the previous generated output has already been removed.
+go_mod_versions="$(awk '
+  $1 == "go" {
+    go_count++
+    if (go_count > 1 || NF < 2 || (NF > 2 && $3 !~ /^\/\//)) {
+      invalid = 1
+    } else {
+      go_version = $2
+    }
+  }
+  $1 == "toolchain" {
+    toolchain_count++
+    if (toolchain_count > 1 || NF < 2 || (NF > 2 && $3 !~ /^\/\//)) {
+      invalid = 1
+    } else {
+      toolchain_version = $2
+    }
+  }
+  END {
+    if (invalid || go_count != 1 || toolchain_count > 1) exit 1
+    printf "%s\t%s\n", go_version, toolchain_version
+  }
+' go.mod)" || {
+  echo "ERROR: unable to read the Go version directive from go.mod" >&2
+  exit 1
+}
+IFS=$'\t' read -r go_directive toolchain_directive <<<"$go_mod_versions"
+
+parse_go_version() {
+  local version="$1"
+  if [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]; then
+    parsed_go_major="${BASH_REMATCH[1]}"
+    parsed_go_minor="${BASH_REMATCH[2]}"
+    parsed_go_patch="${BASH_REMATCH[4]:-0}"
+    return 0
+  fi
+  return 1
+}
+
+# Compare decimal version components as strings. Bash arithmetic is signed
+# and overflows on valid-looking future version components with many digits.
+decimal_component_less() {
+  local LC_ALL=C
+  local left="$1" right="$2"
+  if ((${#left} < ${#right})); then
+    return 0
+  fi
+  if ((${#left} > ${#right})); then
+    return 1
+  fi
+  [[ "$left" < "$right" ]]
+}
+
+go_version_less() {
+  local left="$1" right="$2"
+  local left_major left_minor left_patch
+  local right_major right_minor right_patch
+
+  parse_go_version "$left" || return 2
+  left_major="$parsed_go_major"
+  left_minor="$parsed_go_minor"
+  left_patch="$parsed_go_patch"
+
+  parse_go_version "$right" || return 2
+  right_major="$parsed_go_major"
+  right_minor="$parsed_go_minor"
+  right_patch="$parsed_go_patch"
+
+  if [[ "$left_major" != "$right_major" ]]; then
+    decimal_component_less "$left_major" "$right_major"
+  elif [[ "$left_minor" != "$right_minor" ]]; then
+    decimal_component_less "$left_minor" "$right_minor"
+  elif [[ "$left_patch" != "$right_patch" ]]; then
+    decimal_component_less "$left_patch" "$right_patch"
+  else
+    return 1
+  fi
+}
+
+if ! parse_go_version "$go_directive"; then
+  printf 'ERROR: invalid Go version directive in go.mod: %q\n' "$go_directive" >&2
+  exit 1
+fi
+required_go_version="$go_directive"
+
+if [[ -n "$toolchain_directive" && "$toolchain_directive" != default ]]; then
+  if [[ "$toolchain_directive" != go* ]]; then
+    printf 'ERROR: invalid Go toolchain directive in go.mod: %q\n' "$toolchain_directive" >&2
+    exit 1
+  fi
+  toolchain_version="${toolchain_directive#go}"
+  if [[ ! "$toolchain_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || ! parse_go_version "$toolchain_version"; then
+    printf 'ERROR: invalid Go toolchain directive in go.mod: %q\n' "$toolchain_directive" >&2
+    exit 1
+  fi
+  if go_version_less "$toolchain_version" "$go_directive"; then
+    printf 'ERROR: go.mod toolchain directive (%s) must not be older than its go directive (%s)\n' \
+      "$toolchain_directive" "$go_directive" >&2
+    exit 1
+  fi
+  required_go_version="$toolchain_version"
+fi
+
 go_version="$(GOTOOLCHAIN=local go env GOVERSION 2>/dev/null)" || {
   echo "ERROR: unable to determine the installed Go toolchain version" >&2
   exit 1
 }
-if [[ "$go_version" =~ ^go([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-  go_major="${BASH_REMATCH[1]}"
-  go_minor="${BASH_REMATCH[2]}"
-  go_patch="${BASH_REMATCH[3]}"
-else
+if [[ "$go_version" != go* ]] || ! parse_go_version "${go_version#go}"; then
   printf 'ERROR: unrecognized Go toolchain version: %s\n' "$go_version" >&2
   exit 1
 fi
-if (( go_major < 1 || (go_major == 1 && (go_minor < 27 || (go_minor == 27 && go_patch < 4))) )); then
-  printf 'ERROR: Go 1.27.4 or newer is required (found %s)\n' "$go_version" >&2
+if go_version_less "${go_version#go}" "$required_go_version"; then
+  printf 'ERROR: Go %s or newer is required (found %s)\n' "$required_go_version" "$go_version" >&2
   exit 1
 fi
+
+# All later Go commands must use the locally validated toolchain. Otherwise a
+# caller-supplied GOTOOLCHAIN setting could request a download after cleanup.
+export GOTOOLCHAIN=local
+
+# Validate the complete module file before cleanup, not only its go/toolchain
+# directives. A malformed require/replace/exclude block would otherwise fail
+# later during dependency resolution after previous generated output is gone.
+GOTOOLCHAIN=local go mod edit -json >/dev/null 2>&1 || {
+  echo "ERROR: go.mod contains invalid module syntax" >&2
+  exit 1
+}
 
 [[ "$MAX_RULESET_BYTES" =~ ^[1-9][0-9]{0,17}$ ]] || {
   echo "ERROR: MAX_RULESET_BYTES must be a positive decimal integer of at most 18 digits" >&2
@@ -497,10 +607,18 @@ for manifest in "${manifests[@]}"; do
     --cache-dir build/source-cache \
     --summary "$summary_file"
 
-  # Clear values from the previous list so a missing key can never reuse them.
-  unset sources_configured sources_succeeded
-  # shellcheck disable=SC1090
-  source "$summary_file"
+  # Read the two keys build.sh needs as plain data. The summary is generated
+  # key=value text, so it must never be executed as shell. Reset both values
+  # first so a key missing from the file can never reuse the previous list's.
+  sources_configured=""
+  sources_succeeded=""
+  # The trailing check keeps a final line without a newline from being dropped.
+  while IFS='=' read -r summary_key summary_value || [[ -n "$summary_key" ]]; do
+    case "$summary_key" in
+      sources_configured) sources_configured="$summary_value" ;;
+      sources_succeeded) sources_succeeded="$summary_value" ;;
+    esac
+  done < "$summary_file"
   configured_count="${sources_configured:-0}"
   succeeded_count="${sources_succeeded:-0}"
 
