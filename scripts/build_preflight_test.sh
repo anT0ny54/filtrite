@@ -6,12 +6,23 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fakebin="$work/bin"
+real_go="$(type -P go)"
 mkdir -p "$fakebin"
 cat >"$fakebin/go" <<'GO'
 #!/usr/bin/env bash
 if [[ "${1:-}" == env && "${2:-}" == GOVERSION ]]; then
-  printf '%s\n' "${FAKE_GO_VERSION:-go1.27.4}"
+  printf '%s\n' "${FAKE_GO_VERSION:-go1.27.5}"
   exit 0
+fi
+if [[ "${1:-}" == mod && "${2:-}" == edit && "${3:-}" == -json ]]; then
+  exec env GOTOOLCHAIN=local "$REAL_GO" "$@"
+fi
+if [[ "${1:-}" == build ]]; then
+  printf 'GO_BUILD_GOTOOLCHAIN=%s\n' "${GOTOOLCHAIN:-unset}" | tee -a "${GO_BUILD_LOG:-/dev/null}" >&2
+  if [[ "${GOTOOLCHAIN:-}" == local ]]; then
+    exit 91
+  fi
+  exit 92
 fi
 printf 'unexpected go invocation during rejected preflight: %s\n' "$*" >&2
 exit 90
@@ -26,6 +37,7 @@ new_fixture() {
   repo="$work/$name"
   mkdir -p "$repo/lists" "$repo/filters" "$repo/dist" "$repo/build/work" "$repo/build/source-cache"
   cp "$root/build.sh" "$repo/build.sh"
+  cp "$root/go.mod" "$repo/go.mod"
   printf 'https://example.com/list.txt\n' >"$repo/lists/adblock.txt"
   printf '! custom rules\n' >"$repo/custom-rules.txt"
   printf 'keep filters\n' >"$repo/filters/sentinel.txt"
@@ -38,7 +50,7 @@ run_expect_failure() {
   local expected="$1"
   shift
   local log="$work/build.log"
-  if (cd "$repo" && env PATH="$fakebin:$PATH" FAKE_GO_VERSION="${FAKE_GO_VERSION:-go1.27.4}" "$@" bash ./build.sh) >"$log" 2>&1; then
+  if (cd "$repo" && env PATH="$fakebin:$PATH" REAL_GO="$real_go" FAKE_GO_VERSION="${FAKE_GO_VERSION:-go1.27.5}" "$@" bash ./build.sh) >"$log" 2>&1; then
     echo "FAIL: build.sh unexpectedly succeeded (expected: $expected)" >&2
     cat "$log" >&2
     exit 1
@@ -250,9 +262,121 @@ new_fixture converter-url-host-at-limit
 run_expect_failure 'CONVERTER_URL port must be between 1 and 65535' env "CONVERTER_URL=https://$max_host:65536/download.zip"
 assert_generated_sentinels_preserved
 
-# A prerelease or decorated GOVERSION string is not a stable Go 1.27.4+ toolchain.
+# A prerelease or decorated GOVERSION string is not a stable toolchain.
 new_fixture go-prerelease
-FAKE_GO_VERSION=go1.27.4rc1 run_expect_failure 'unrecognized Go toolchain version'
+FAKE_GO_VERSION=go1.27.5rc1 run_expect_failure 'unrecognized Go toolchain version'
+assert_generated_sentinels_preserved
+
+# The required toolchain is read from go.mod, not duplicated in build.sh.
+new_fixture go-version-requirement-from-mod
+sed -i 's/^go 1\.27\.5$/go 1.27.6/' "$repo/go.mod"
+FAKE_GO_VERSION=go1.27.5 run_expect_failure 'Go 1.27.6 or newer is required'
+assert_generated_sentinels_preserved
+
+new_fixture go-version-toolchain-directive
+printf 'toolchain go1.27.6\n' >>"$repo/go.mod"
+FAKE_GO_VERSION=go1.27.5 run_expect_failure 'Go 1.27.6 or newer is required'
+assert_generated_sentinels_preserved
+
+new_fixture go-toolchain-older-than-go-directive
+printf 'toolchain go1.27.4\n' >>"$repo/go.mod"
+run_expect_failure 'must not be older than its go directive'
+assert_generated_sentinels_preserved
+
+new_fixture go-toolchain-missing-prefix
+printf 'toolchain 1.27.6\n' >>"$repo/go.mod"
+run_expect_failure 'invalid Go toolchain directive in go.mod'
+assert_generated_sentinels_preserved
+
+# The Go toolchain directive's special `default` value is valid and disables
+# automatic toolchain switching; the go directive remains the minimum version.
+new_fixture go-toolchain-default
+printf 'toolchain default\n' >>"$repo/go.mod"
+run_expect_failure 'CONVERTER_URL must be a non-empty HTTPS URL' \
+  env CONVERTER_URL=http://example.com/converter.zip
+assert_generated_sentinels_preserved
+
+# A caller-supplied GOTOOLCHAIN selector must not trigger a toolchain download
+# after the generated directories have been cleared. Later Go builds stay on
+# the exact local toolchain that passed preflight.
+new_fixture go-build-forces-local-toolchain
+mkdir -p "$repo/deps"
+printf 'cached converter placeholder\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+go_build_log="$work/go-build-toolchain.log"
+: >"$go_build_log"
+run_expect_failure 'GO_BUILD_GOTOOLCHAIN=local' \
+  env GOTOOLCHAIN=go1.99.0+auto GO_BUILD_LOG="$go_build_log"
+[[ "$(wc -l <"$go_build_log")" -eq 2 ]] || {
+  printf 'FAIL: expected both helper builds to use local GOTOOLCHAIN, got:\n' >&2
+  cat "$go_build_log" >&2
+  exit 1
+}
+
+new_fixture go-toolchain-short-version
+printf 'toolchain go1.27\n' >>"$repo/go.mod"
+run_expect_failure 'invalid Go toolchain directive in go.mod'
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-duplicate-go-directives
+printf 'go 1.27.6\n' >>"$repo/go.mod"
+run_expect_failure 'unable to read the Go version directive from go.mod'
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-duplicate-toolchain-directives
+printf 'toolchain go1.27.6\ntoolchain go1.27.7\n' >>"$repo/go.mod"
+run_expect_failure 'unable to read the Go version directive from go.mod'
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-go-directive-extra-token
+printf 'go 1.27.5 unexpected\n' >"$repo/go.mod"
+run_expect_failure 'unable to read the Go version directive from go.mod'
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-toolchain-directive-extra-token
+printf 'toolchain go1.27.6 unexpected\n' >>"$repo/go.mod"
+run_expect_failure 'unable to read the Go version directive from go.mod'
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-inline-comments
+sed -i 's/^go 1\.27\.5$/go 1.27.5 \/\/ minimum Go version/' "$repo/go.mod"
+printf 'toolchain go1.27.6 // minimum toolchain\n' >>"$repo/go.mod"
+FAKE_GO_VERSION=go1.27.5 run_expect_failure 'Go 1.27.6 or newer is required'
+assert_generated_sentinels_preserved
+
+# Version components are compared as decimal strings, not signed Bash
+# integers, so unusually large values cannot overflow into a lower version.
+new_fixture go-mod-huge-minimum-version
+sed -i 's/^go 1\.27\.5$/go 1.999999999999999999999999.5/' "$repo/go.mod"
+run_expect_failure 'Go 1.999999999999999999999999.5 or newer is required'
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-huge-toolchain-version
+printf 'toolchain go1.999999999999999999999999.5\n' >>"$repo/go.mod"
+run_expect_failure 'Go 1.999999999999999999999999.5 or newer is required'
+assert_generated_sentinels_preserved
+
+new_fixture go-huge-installed-version
+FAKE_GO_VERSION=go1.999999999999999999999999.5 \
+  run_expect_failure 'CONVERTER_URL must be a non-empty HTTPS URL' \
+  env CONVERTER_URL=http://example.com/converter.zip
+assert_generated_sentinels_preserved
+
+new_fixture go-mod-missing-go-directive
+printf 'module test\n\ntoolchain go1.27.5\n' >"$repo/go.mod"
+run_expect_failure 'unable to read the Go version directive from go.mod'
+assert_generated_sentinels_preserved
+
+# Validate the complete module grammar before cleanup, including directives
+# that are unrelated to the version check above.
+new_fixture go-mod-malformed-require-directive
+cat >>"$repo/go.mod" <<'MOD'
+
+require (
+  example.com/invalid v1.2.3 unexpected-token
+)
+MOD
+run_expect_failure 'go.mod contains invalid module syntax'
 assert_generated_sentinels_preserved
 
 # Invalid user configuration is caught before removing prior output as well.
@@ -265,7 +389,7 @@ run_expect_failure 'MAX_RULESET_BYTES must be a positive decimal integer' env MA
 assert_generated_sentinels_preserved
 
 new_fixture old-go-patch
-FAKE_GO_VERSION=go1.27.3 run_expect_failure 'Go 1.27.4 or newer is required'
+FAKE_GO_VERSION=go1.27.4 run_expect_failure 'Go 1.27.5 or newer is required'
 assert_generated_sentinels_preserved
 
 printf 'OK: build preflight regression tests passed (%d cases)\n' "$case_count"
