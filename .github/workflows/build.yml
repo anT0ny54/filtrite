@@ -23,13 +23,15 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
-    name: Build
+    name: Build and validate
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
 
     steps:
       - name: Download repo
@@ -58,6 +60,9 @@ jobs:
       - name: Test release retention cleanup
         run: bash scripts/prune_releases_test.sh
 
+      - name: Test release artifact verification
+        run: bash scripts/verify_release_assets_test.sh
+
       # Invoked via bash so the job works even if the checkout does not
       # preserve the executable bit (e.g. Windows-hosted checkouts, archives).
       - name: Build and validate
@@ -66,23 +71,82 @@ jobs:
       - name: Validator regression tests
         run: bash scripts/validate_test.sh
 
+      # This check is kept inline in the workflow because the downloaded
+      # converter has already executed in this job and could alter workspace
+      # scripts. upload-artifact follows symbolic links, so reject links here.
+      - name: Verify files before artifact upload
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+          for dir in dist build; do
+            [[ -d "$dir" && ! -L "$dir" ]] || fail "artifact directory must be a real directory: $dir"
+          done
+          summary=build/release-summary.md
+          [[ -f "$summary" && ! -L "$summary" && -s "$summary" ]] || fail "release summary must be a non-empty regular file: $summary"
+          [[ "$(stat -c '%h' -- "$summary")" == 1 ]] || fail "release summary must not have hard links: $summary"
+
+          shopt -s nullglob dotglob
+          assets=(dist/*)
+          ((${#assets[@]} > 0)) || fail 'no release .dat assets found in dist'
+          for asset in "${assets[@]}"; do
+            [[ "${asset##*/}" == *.dat ]] || fail "unexpected entry in release asset directory: $asset"
+            [[ -f "$asset" && ! -L "$asset" && -s "$asset" ]] || fail "release asset must be a non-empty regular file: $asset"
+            [[ "$(stat -c '%h' -- "$asset")" == 1 ]] || fail "release asset must not have hard links: $asset"
+          done
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: |
+            dist/*.dat
+            build/release-summary.md
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish releases
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      # Keep the write-enabled token in this separate, trusted release job.
+      # Do not persist checkout credentials into Git config.
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify downloaded release assets
+        run: bash scripts/verify-release-assets.sh release-assets
+
       - name: Generate tag name
-        run: echo "TAG_NAME=$(date +%F-%H-%M-%S)" >> "$GITHUB_ENV"
+        run: echo "TAG_NAME=$(date -u +%F-%H-%M-%S)" >> "$GITHUB_ENV"
 
       - name: Release filter lists
-        uses: softprops/action-gh-release@v3.0.3
-        with:
-          files: dist/*.dat
-          name: Automatic list generation
-          tag_name: ${{ env.TAG_NAME }}
-          target_commitish: ${{ github.sha }}
-          body_path: build/release-summary.md
-          make_latest: true
+        run: |
+          gh release create "$TAG_NAME" \
+            release-assets/dist/*.dat \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Automatic list generation" \
+            --notes-file release-assets/build/release-summary.md \
+            --target "$GITHUB_SHA" \
+            --latest
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Delete older releases
         run: bash scripts/prune-releases.sh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
