@@ -106,9 +106,6 @@ func (s *ExternalSorter) Add(rule string) error {
 // is canceled before the publication boundary. The existing output is left
 // untouched when cancellation is observed.
 func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (result SortResult, err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return SortResult{}, err
 	}

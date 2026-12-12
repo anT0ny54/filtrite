@@ -36,9 +36,6 @@ type RuleSink func(string) error
 // source before sorting. Any rejected-report records buffered before
 // cancellation are still finalized.
 func ReadFileToSinkContext(ctx context.Context, input, rejectedPath string, sink RuleSink) (stats Stats, returnErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return Stats{}, fmt.Errorf("read %s canceled: %w", input, err)
 	}
@@ -621,6 +618,12 @@ func validDomain(s string) bool {
 }
 
 func sanitizeReport(s string) string {
+	// Most rejected rules are printable ASCII. Those bytes are already valid
+	// UTF-8 and survive the mapping below unchanged, so return them as-is and
+	// skip two allocations per rejected line.
+	if isPrintableASCII(s) {
+		return s
+	}
 	// Rejection reports may contain arbitrary bytes from downloaded lists.
 	// Keep printable Unicode, replace malformed UTF-8, and strip non-printing
 	// characters (including control bytes, bidi formatting, NUL, and terminal
@@ -631,4 +634,15 @@ func sanitizeReport(s string) string {
 		}
 		return r
 	}, strings.ToValidUTF8(s, "\uFFFD"))
+}
+
+// isPrintableASCII reports whether every byte of s is in the printable ASCII
+// range 0x20-0x7e (space through tilde).
+func isPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
 }
