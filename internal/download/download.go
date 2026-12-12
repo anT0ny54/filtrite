@@ -69,9 +69,6 @@ func newClient(timeout time.Duration) *http.Client {
 // so a canceled build does not have to finish scanning a large comment-heavy
 // manifest before it can stop.
 func URLsFromFileContext(ctx context.Context, path string) ([]string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("read source list canceled: %w", err)
 	}
@@ -169,9 +166,6 @@ func URLsFromFileContext(ctx context.Context, path string) ([]string, error) {
 // atomic replacement, so a later manifest in the same build can reuse a
 // source without downloading it again.
 func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, workers, retries int, timeout time.Duration) ([]Result, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	// Honor cancellation and expired deadlines up front so behavior does not
 	// depend on whether the sources happen to be cached.
 	if err := ctx.Err(); err != nil {
@@ -330,9 +324,6 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 }
 
 func cachedFileContext(ctx context.Context, cacheDir, rawURL string) (string, int64, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return "", 0, false, err
 	}
@@ -482,7 +473,11 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		return "", 0, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	// A filter snapshot must be complete. Accepting every 2xx response would
+	// also accept 206 Partial Content, which can publish and cache only a slice
+	// of a source as though it were the complete list. The source contract is
+	// an ordinary full GET, so require HTTP 200 explicitly.
+	if resp.StatusCode != http.StatusOK {
 		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		drainBody(resp)
 		return "", 0, &statusError{Code: resp.StatusCode, Status: resp.Status, RetryAfter: retryAfter}
@@ -673,9 +668,6 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 var htmlErrorPrefixes = [...][]byte{[]byte("<!doctype html"), []byte("<html"), []byte("<head"), []byte("<body")}
 
 func htmlErrorContext(ctx context.Context, path string) (bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

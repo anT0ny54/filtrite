@@ -641,6 +641,37 @@ func partialHandler(body string, failFirst int64, calls *atomic.Int64) http.Hand
 	}
 }
 
+func TestGetRejectsPartialContentResponse(t *testing.T) {
+	const body = "||partial.example^\n"
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Range", "bytes 0-"+strconv.Itoa(len(body)-1)+"/100")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	c := newClient(5 * time.Second)
+	defer c.CloseIdleConnections()
+	_, _, err := get(context.Background(), c, srv.URL, dir, 3, newByteBudget(MaxTotalBytes))
+	if err == nil || !strings.Contains(err.Error(), "206 Partial Content") {
+		t.Fatalf("get error=%v, want HTTP 206 rejection", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("server calls=%d, want one non-retried request", calls.Load())
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("partial response was published or left temporary files: %v", entries)
+	}
+}
+
 func TestGetRetriesAfterPartialResponseWithoutLeakingBudget(t *testing.T) {
 	body := strings.Repeat("||example.com^\n", 20)
 	var calls atomic.Int64
