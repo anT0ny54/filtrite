@@ -143,12 +143,21 @@ func Convert(ctx context.Context, o Options) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("close temporary output: %w", err)
 	}
-	defer func() { _ = os.Remove(tmpPath) }()
+	// The temporary output is removed on every failure path. After a successful
+	// rename it no longer exists under tmpPath, so the cleanup is skipped rather
+	// than issuing a second removal against a path that was already published.
+	tmpPublished := false
+	defer func() {
+		if !tmpPublished {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	args := []string{"--input_format=filter-list", "--output_format=unindexed-ruleset", "--input_files=" + o.Input, "--output_file=" + tmpPath}
 	cmd := exec.CommandContext(ctx, converterPath, args...)
 	var logf *os.File
 	var logTempPath string
 	var logTempInfo os.FileInfo
+	logPublished := false
 	if o.Log != "" {
 		if err := os.MkdirAll(filepath.Dir(o.Log), 0o755); err != nil {
 			return fmt.Errorf("create log directory: %w", err)
@@ -167,7 +176,11 @@ func Convert(ctx context.Context, o Options) error {
 			_ = os.Remove(logTempPath)
 			return fmt.Errorf("inspect temporary converter log: %w", err)
 		}
-		defer os.Remove(logTempPath)
+		defer func() {
+			if !logPublished {
+				_ = os.Remove(logTempPath)
+			}
+		}()
 		cmd.Stdout = logf
 		cmd.Stderr = logf
 	}
@@ -200,6 +213,8 @@ func Convert(ctx context.Context, o Options) error {
 			default:
 				if err := os.Rename(logTempPath, o.Log); err != nil {
 					logErr = fmt.Errorf("replace converter log %s: %w", o.Log, err)
+				} else {
+					logPublished = true
 				}
 			}
 		}
@@ -249,5 +264,6 @@ func Convert(ctx context.Context, o Options) error {
 	if err := os.Rename(tmpPath, o.Output); err != nil {
 		return fmt.Errorf("replace output %s: %w", o.Output, err)
 	}
+	tmpPublished = true
 	return nil
 }
