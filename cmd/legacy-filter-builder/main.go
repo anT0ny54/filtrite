@@ -29,19 +29,16 @@ func main() {
 	sortChunkBytes := flag.Int64("sort-chunk-bytes", filter.DefaultSortChunkBytes, "maximum in-memory sorter chunk size in bytes")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := runWithContext(ctx, *sources, *custom, *output, *buildDir, *cacheDir, *summary, *allowPartial, *sortChunkBytes)
-	stop()
 	// runWithContext() and filter.NewExternalSorter share one policy: a non-positive
 	// --sort-chunk-bytes is an error, never silently coerced to the default.
+	err := runWithContext(ctx, *sources, *custom, *output, *buildDir, *cacheDir, *summary, *allowPartial, *sortChunkBytes)
+	stop()
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
 func runWithContext(parent context.Context, sources, custom, outFile, buildDir, cacheDir, summaryPath string, allowPartial bool, sortChunkBytes int64) error {
-	if parent == nil {
-		parent = context.Background()
-	}
 	// A canceled command must not remove an old success summary or create
 	// staging directories before it has a chance to stop the download work.
 	if err := parent.Err(); err != nil {
