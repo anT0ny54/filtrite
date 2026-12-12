@@ -253,17 +253,8 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 		return results, fmt.Errorf("%s: %w", results[overflow].URL, ErrTooLarge)
 	}
 	if len(missing) == 0 {
-		// An all-cached build never reaches the worker loop, so re-check the
-		// context here; otherwise a cancellation or deadline that fired while
-		// the cache was being scanned would be silently ignored.
-		if err := ctx.Err(); err != nil {
-			for i := range results {
-				if results[i].Err == nil {
-					results[i].Err = err
-				}
-			}
-			return results, err
-		}
+		// Every source was a cache hit. The context was already checked after
+		// the cache scan above, so no second check is needed here.
 		return results, nil
 	}
 	// Only builds that actually download need an HTTP client; constructing
@@ -467,7 +458,7 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		return "", 0, err
 	}
 	req.Header.Set("Accept", "text/plain, text/*;q=0.9, */*;q=0.1")
-	req.Header.Set("User-Agent", "filtrite/4.0 (legacy-subresource-filter-builder)")
+	req.Header.Set("User-Agent", "filtrite/4.1 (legacy-subresource-filter-builder)")
 	resp, err := c.Do(req)
 	if err != nil {
 		return "", 0, err
