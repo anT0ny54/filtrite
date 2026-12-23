@@ -9,10 +9,11 @@ import (
 	"testing"
 )
 
-// TestReadFileToSinkReportsPhysicalLineNumbers mixes a BOM, comments, blank
-// lines, indented comments, CRLF endings, and two rejected rules. Rejected
-// report entries must carry the physical source line number, and comment or
-// blank lines must count toward Read without being reported.
+// TestReadFileToSinkReportsPhysicalLineNumbers mixes a BOM, "!" comments,
+// blank lines, indented "!" comments, CRLF endings, and rejected rules.
+// Rejected report entries must carry the physical source line number. "!"
+// comments and blank lines count toward Read without being reported, while a
+// "#" line is not a comment in this format and is reported as rejected.
 func TestReadFileToSinkReportsPhysicalLineNumbers(t *testing.T) {
 	dir := t.TempDir()
 	in := filepath.Join(dir, "in.txt")

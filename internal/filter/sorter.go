@@ -95,7 +95,7 @@ func (s *ExternalSorter) Add(rule string) error {
 	s.bytes += ruleBytes
 	// A single rule may be larger than a caller's configured chunk. Keep it
 	// as a standalone disk chunk instead of retaining it in the in-memory
-	// batch until another rule arrives or Finish is called.
+	// batch until another rule arrives or FinishContext is called.
 	if ruleBytes > s.chunkBytes {
 		return s.flushChunk()
 	}
@@ -200,7 +200,7 @@ func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (resu
 // mergeRound merges consecutive groups of at most fanIn sorted chunks into
 // single sorted intermediate chunks (without deduplication) and returns the
 // replacement chunk list. Consumed input chunks are removed immediately;
-// intermediate chunks are tracked on s.chunks so Finish's deferred cleanup
+// intermediate chunks are tracked on s.chunks so FinishContext's deferred cleanup
 // still removes them on any error path.
 func (s *ExternalSorter) mergeRound(ctx context.Context, chunks []string, fanIn int) ([]string, error) {
 	next := make([]string, 0, (len(chunks)+fanIn-1)/fanIn)
