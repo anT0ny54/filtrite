@@ -72,6 +72,23 @@ func rejectAliasedPaths(input, output, converter, logPath string) error {
 	return nil
 }
 
+// checkLeafPath validates the final component of an output or log path before
+// any temporary file is created. A missing leaf is acceptable. A symlink is
+// rejected rather than followed, and any other non-regular object is rejected
+// so the atomic replacement cannot clobber a directory, FIFO, or device.
+func checkLeafPath(label, path string) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil && info.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%s path must not be a symlink: %s", label, path)
+	case err == nil && !info.Mode().IsRegular():
+		return fmt.Errorf("%s path must be a regular file: %s", label, path)
+	case err != nil && !os.IsNotExist(err):
+		return fmt.Errorf("inspect %s path: %w", label, err)
+	}
+	return nil
+}
+
 func Convert(ctx context.Context, o Options) error {
 	if strings.TrimSpace(o.Converter) == "" {
 		return fmt.Errorf("converter is empty")
@@ -104,24 +121,12 @@ func Convert(ctx context.Context, o Options) error {
 	// The output is atomically replaced after conversion. Reject leaf symlinks
 	// rather than silently replacing a link whose target may be outside the
 	// build tree, and reject other non-regular objects before creating temps.
-	outputInfo, err := os.Lstat(o.Output)
-	switch {
-	case err == nil && outputInfo.Mode()&os.ModeSymlink != 0:
-		return fmt.Errorf("output path must not be a symlink: %s", o.Output)
-	case err == nil && !outputInfo.Mode().IsRegular():
-		return fmt.Errorf("output path must be a regular file: %s", o.Output)
-	case err != nil && !os.IsNotExist(err):
-		return fmt.Errorf("inspect output path: %w", err)
+	if err := checkLeafPath("output", o.Output); err != nil {
+		return err
 	}
 	if o.Log != "" {
-		info, err := os.Lstat(o.Log)
-		switch {
-		case err == nil && info.Mode()&os.ModeSymlink != 0:
-			return fmt.Errorf("log path must not be a symlink: %s", o.Log)
-		case err == nil && !info.Mode().IsRegular():
-			return fmt.Errorf("log path must be a regular file: %s", o.Log)
-		case err != nil && !os.IsNotExist(err):
-			return fmt.Errorf("stat log path: %w", err)
+		if err := checkLeafPath("log", o.Log); err != nil {
+			return err
 		}
 	}
 	outDir := filepath.Dir(o.Output) // never empty: "." for a bare filename
