@@ -44,7 +44,7 @@ go_mod_versions="$(awk '
     }
   }
   END {
-    if (invalid || go_count != 1 || toolchain_count > 1) exit 1
+    if (invalid || go_count != 1) exit 1
     printf "%s\t%s\n", go_version, toolchain_version
   }
 ' go.mod)" || {
@@ -249,7 +249,7 @@ done
 check_input_path() {
   local input="$1"
   local label="$2"
-  local resolved input_identity managed_identity managed
+  local resolved input_identity managed_identity managed i
 
   if [[ "$input" == *$'\n'* ]]; then
     printf 'ERROR: %s path must not contain a newline: %q\n' "$label" "$input" >&2
@@ -501,6 +501,7 @@ if [[ -n "${CONVERTER_SHA256:-}" || ! -f "$converter_bin" || ! -x "$converter_bi
       echo "ERROR: CONVERTER_SHA256 must contain exactly 64 hexadecimal characters" >&2
       exit 1
     }
+    CONVERTER_SHA256="${CONVERTER_SHA256,,}"
     command -v sha256sum >/dev/null || {
       echo "ERROR: sha256sum is required when CONVERTER_SHA256 is set" >&2
       exit 1

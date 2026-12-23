@@ -1,21 +1,15 @@
 # Changelog
 
-## [4.1] - 2026-12-12
+## [4.2] - 2026-12-23
 
 ### Changed
-- `internal/ruleset/ruleset.go`: the temporary converter output and the temporary converter log are removed only when they were not published. The previous unconditional deferred removal ran against a path that had already been renamed into place.
-- `internal/filter/sorter.go`: the same published-flag cleanup applies to the sorter's temporary output. The temporary file is now named after the destination (`.<name>.tmp-*`) instead of the fixed prefix `.filters.tmp-`, matching the converter wrapper.
-- `internal/download/download.go`: the HTTP User-Agent is `filtrite/4.1`.
-- `README.md`: states the current version and points to this changelog.
-- Build, validation, release, and keep-alive behavior, rule syntax, and generated output are unchanged.
-- `internal/filter/filter.go`: `normalize` strips the `@@` exception prefix before the regex and metadata checks. Exception-prefixed regex lines now report `regex-filter` and metadata lines report `metadata`, instead of `unsupported-exception-rule` or `non-ascii-or-whitespace`. Both forms are still rejected; only the rejected-report reason label changes.
-- `internal/download/download.go`: removed a redundant second context check in the all-cached path of `AllWithCache`. The check that runs immediately after the cache scan already covers cancellation and deadlines.
-- `README.md`: corrected the description of `scripts/build_preflight_test.sh`. It forwards `go mod edit -json` to the real `go` on `PATH`, so a Go installation is still required.
+- `cmd/legacy-filter-builder/main.go`: removed a redundant context-cancellation check after the source-download error report. The same condition already returns earlier in `runWithContext`, and every later stage re-checks the context, so cancellation still aborts the build.
+- `build.sh`: removed a redundant `toolchain_count > 1` condition from the `go.mod` directive parser. The toolchain branch already marks duplicate toolchain directives as invalid. Behavior is unchanged.
+- `internal/filter/sorter.go`: corrected two comments that named `Finish` instead of `FinishContext`.
+- `README.md`: clarified that the build-preflight test forwards `go mod edit -json` to the real `go` found on `PATH` when the suite starts.
+- `CHANGELOG.md`: reduced to the latest release entry. The previous 4.2 review note stated that no dead code was found; that statement is superseded by this entry.
 
-### Added
-- `internal/filter/sorter_test.go`: regression test asserting that no temporary publication file survives a successful publish or a failed rename.
-- `internal/filter/normalize_reason_test.go`: regression test pinning the specific rejection reasons for exception-prefixed regex, metadata, and bare `@@` lines.
-
-### Notes
-- Valid inputs produce byte-identical output to 4.0.
-- Verified with `go vet`, `go test`, `go test -race`, the four shell test suites, and an offline end-to-end build that ran the real Chromium `ruleset_converter`. That run predates the cleanup edits listed above; re-run `go test ./...`, `go test -race ./...`, and `go vet ./...` before release.
+### Verification
+- Shell suites run in the review environment: `scripts/validate_test.sh`, `scripts/verify_release_assets_test.sh`, and `scripts/build_preflight_test.sh` (58 cases; one fixture that needs the real `go mod edit` parser was excluded because no Go toolchain was available).
+- `bash -n` passes for `build.sh` and every script under `scripts/`.
+- The Go suites (`go test ./...`, `go test -race -p 1 ./...`, `go vet ./...`, `gofmt`) and the release-retention suite (which needs `jq` and `gh`) were not run in this environment. Run the maintainer verification block in the README before release.

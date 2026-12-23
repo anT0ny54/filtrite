@@ -1,6 +1,6 @@
 # ⚡ Filtrite
 
-**Version 4.1** — see [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
+**Version 4.2** — see [`CHANGELOG.md`](CHANGELOG.md) for the release notes.
 
 Filtrite builds a **legacy Chromium `subresource_filter`** network-filter list and converts it to an unindexed Chromium ruleset for browsers/builds that still use that engine.
 
@@ -149,7 +149,7 @@ For direct builder use, partial source failures are disabled by default. Use `--
 https://github.com/xarantolus/subresource_filter_tools/releases/latest/download/subresource_filter_tools_linux-x64.zip
 ```
 
-A refreshed converter is extracted to a same-directory temporary file under `deps/` and atomically replaces the cache entry with owner-only (`0700`) permissions; a valid symlink at the cache leaf is replaced rather than followed. Override the location with `CONVERTER_URL=<https url>` — before cleanup, the preflight checks the HTTPS scheme, rejects whitespace and any percent sign not followed by two ASCII hexadecimal digits (valid percent escapes are preserved), and validates the authority as a DNS name (dot-separated labels of 1–63 alphanumeric characters with optional interior hyphens and a 253-character total limit, or a single label such as `localhost`), a strict dotted-quad IPv4 literal when the host is entirely numeric (exactly four decimal octets, each 0–255, with no leading zeros or trailing dot), or a bracketed IPv6 literal (including an optional final strict IPv4 dotted-quad tail, with at most one `::` compression and valid group/octet counts); an optional port must be 1–65535. These malformed scheme, authority, host, port, whitespace, or percent-escape configurations fail before prior output is deleted; the preflight does not perform a network request or validate whether the remote path exists. Pin the converter archive with `CONVERTER_SHA256=<hex>`. When set, `build.sh` downloads a fresh archive even if a cached converter exists, verifies its SHA-256 before extraction, and aborts on a mismatch. The existing cached converter is left untouched until the replacement has been verified and extracted; a failed download, checksum, or extraction therefore preserves the prior cached converter. Without a pin, a valid cached converter is reused; each fresh download uses whatever is currently published, so reproducible builds require preserving a known converter binary separately.
+A refreshed converter is extracted to a same-directory temporary file under `deps/` and atomically replaces the cache entry with owner-only (`0700`) permissions; a valid symlink at the cache leaf is replaced rather than followed. Override the location with `CONVERTER_URL=<https url>` — before cleanup, the preflight checks the HTTPS scheme, rejects whitespace and any percent sign not followed by two ASCII hexadecimal digits (valid percent escapes are preserved), and validates the authority as a DNS name (dot-separated labels of 1–63 alphanumeric characters with optional interior hyphens and a 253-character total limit, or a single label such as `localhost`), a strict dotted-quad IPv4 literal when the host is entirely numeric (exactly four decimal octets, each 0–255, with no leading zeros or trailing dot), or a bracketed IPv6 literal (including an optional final strict IPv4 dotted-quad tail, with at most one `::` compression and valid group/octet counts); an optional port must be 1–65535. These malformed scheme, authority, host, port, whitespace, or percent-escape configurations fail before prior output is deleted; the preflight does not perform a network request or validate whether the remote path exists. Pin the converter archive with `CONVERTER_SHA256=<hex>` (64 hexadecimal characters, either case). When set, `build.sh` downloads a fresh archive even if a cached converter exists, verifies its SHA-256 before extraction, and aborts on a mismatch. The existing cached converter is left untouched until the replacement has been verified and extracted; a failed download, checksum, or extraction therefore preserves the prior cached converter. Without a pin, a valid cached converter is reused; each fresh download uses whatever is currently published, so reproducible builds require preserving a known converter binary separately.
 
 `filtrite` itself fails on a missing or empty converter output, so `build.sh` does not re-check for an empty file. `build.sh` checks every generated `dist/<name>.dat` against a **20 MiB default release limit** and fails the build when it is exceeded: the oversized artifact is deleted and the script exits with a nonzero status, so an over-limit ruleset can never be published. Override the ceiling with `MAX_RULESET_BYTES=<bytes>` when intentionally shipping a larger ruleset.
 
@@ -179,19 +179,71 @@ This feeds known-good and known-malformed generated rules through `validate.sh`.
 
 `scripts/prune-releases.sh` requires an authenticated GitHub CLI (`gh`), `jq`, and `GITHUB_REPOSITORY=owner/repository`. It passes that repository explicitly to both release listing and deletion, so cleanup does not depend on whichever repository the current checkout has configured as `gh`'s default. It keeps the two newest published releases by publication time (unpublished drafts do not count) and deletes older published releases with their tags. The helper uses `gh api --paginate --slurp` to retrieve every page, then pipes the combined JSON to standalone `jq` for filtering and sorting; it does not combine `gh api --slurp` with `--jq`, which are mutually exclusive options. To run it manually, set `GITHUB_REPOSITORY` to the intended repository, install `jq`, and authenticate `gh` with permission to delete releases. `scripts/prune_releases_test.sh` checks the helper offline using a fake `gh` command and real `jq`; it covers paginated and out-of-order release data, publication-time ordering, draft exclusion (including draft-only repositories), empty release lists, explicit target-repository selection, rejection of unsupported `gh api` option combinations, and API/deletion failures. The CI workflow runs this regression test before building.
 
-`scripts/build_preflight_test.sh` covers the path-safety preflight that `build.sh` runs before it deletes any previous output: symlink, hard-link, and alias rejection, plus converter URL authority checks (including IPv6 structure and DNS length), percent-escape validation (malformed or incomplete escapes are rejected while valid escapes pass), checksum, size-limit, and Go-version validation. Go-version fixtures cover duplicate/malformed directives, optional inline comments, and oversized numeric components to guard against signed-integer overflow. It uses a fake `go` binary that reports the version under test and forwards only `go mod edit -json` to the real `go` on `PATH`. It therefore needs no network access and does not require a Go 1.27.5 toolchain, but a Go installation of any version must be present. The script reports its fixture count dynamically:
+`scripts/build_preflight_test.sh` covers the path-safety preflight that `build.sh` runs before it deletes any previous output: symlink, hard-link, and alias rejection, plus converter URL authority checks (including IPv6 structure and DNS length), percent-escape validation (malformed or incomplete escapes are rejected while valid escapes pass), checksum, size-limit, and Go-version validation. Go-version fixtures cover duplicate/malformed directives, optional inline comments, and oversized numeric components to guard against signed-integer overflow. It uses a fake `go` binary that reports the version under test and forwards only `go mod edit -json` to the real `go` that was on `PATH` when the suite started. It therefore needs no network access and does not require a Go 1.27.5 toolchain, but a Go installation of any version must be present. The script reports its fixture count dynamically:
 
 ```sh
 bash ./scripts/build_preflight_test.sh
 ```
 
-Run the unit tests, the race-enabled suite, and static analysis:
+The release-maintenance regression checks can also be run offline:
 
 ```sh
-go test ./...
-go test -race ./...
-go vet ./...
+bash ./scripts/prune_releases_test.sh
+bash ./scripts/verify_release_assets_test.sh
 ```
+
+The first exercises release-retention behavior with a fake GitHub CLI. The
+second checks both the shared release-asset verifier and the matching inline
+pre-upload check in the GitHub Actions workflow.
+
+For one complete maintainer verification pass from the repository root, run
+all four shell regression suites followed by the Go tests and static analysis:
+
+```sh
+set -eu
+export GOTOOLCHAIN=local
+for script in build.sh scripts/*.sh; do
+  bash -n "$script"
+done
+bash ./scripts/build_preflight_test.sh
+bash ./scripts/prune_releases_test.sh
+bash ./scripts/verify_release_assets_test.sh
+bash ./scripts/validate_test.sh
+go test ./...
+go test -race -p 1 ./...
+go vet ./...
+GOMAXPROCS=1 go test ./internal/filter -run='^$' -fuzz='^FuzzNormalize$' -fuzztime=2s -parallel=1
+GOMAXPROCS=1 go test ./internal/download -run='^$' -fuzz='^FuzzURLsFromFile$' -fuzztime=2s -parallel=1
+unformatted="$(find cmd internal -type f -name '*.go' -exec gofmt -l {} +)"
+if [ -n "$unformatted" ]; then
+  printf 'Go files need gofmt:\n%s\n' "$unformatted" >&2
+  exit 1
+fi
+```
+
+The block uses portable `set -eu`; each Bash regression script is invoked
+explicitly with `bash`, so the sequence does not depend on a Bash-only shell
+option. The `GOTOOLCHAIN=local` setting prevents Go from downloading or
+switching toolchains implicitly; install the version required by `go.mod`
+before running the sequence. The race suite uses `-p 1` to serialize package
+execution while retaining race instrumentation and reducing peak resource
+use. The first loop checks the syntax of `build.sh` and every shell script
+without executing them. The two bounded fuzz commands smoke-test the
+normalizer and source-manifest parser with one worker; they supplement the
+longer fuzzing guidance above. The final check fails and names any Go source
+files under `cmd/` or `internal/` that are not formatted with `gofmt`.
+
+Run this sequence with the Go toolchain required by `go.mod`. Running the Go
+suite in a temporary copy with a lowered module directive can help diagnose
+source compatibility on an older compiler, but it is not a substitute for
+verification with the required toolchain or for running the full build.
+
+The validator test also cross-checks accepted fixtures with
+`deps/ruleset_converter` when that executable is available; otherwise it
+reports that optional check as skipped.
+
+The last three commands can also be run independently when you do not need
+the full shell regression set.
 
 For an additional local lint pass, install `golangci-lint` v2 and run:
 
@@ -205,9 +257,9 @@ maintainer check; the GitHub Actions workflow's required static-analysis
 step remains `go vet ./...`.
 
 Keep the two test commands separate: `go test ./...` exercises the suite
-without race instrumentation, while `go test -race ./...` adds runtime data-race
-detection. The race-enabled run complements rather than replaces the regular
-run.
+without race instrumentation, while `go test -race -p 1 ./...` adds runtime data-race
+detection with serial package execution. The race-enabled run complements rather
+than replaces the regular run.
 
 Longer fuzzing runs are available for the two most security-relevant parsers;
 use them when touching normalization or source-manifest parsing:
@@ -217,12 +269,17 @@ go test -fuzz=FuzzNormalize -fuzztime=60s ./internal/filter/
 go test -fuzz=FuzzURLsFromFile -fuzztime=60s ./internal/download/
 ```
 
+The complete maintainer verification block above already includes a
+resource-constrained smoke run for both fuzz targets (one worker and two
+seconds per target). Those short runs check that the targets initialize and
+execute; they do not replace longer fuzzing when changing either parser.
+
 `FuzzNormalize` checks that every accepted rule is non-empty, carries no
 rejection reason, and is idempotent (re-normalizing an emitted rule yields the
 identical text). `FuzzURLsFromFile` checks that accepted manifests never
 contain duplicate URLs after canonical deduplication.
 
-The download tests cover cancellation and deadline handling for fully cached manifests, including cancellation during long whitespace-prefixed cache validation, after a fresh response body completes, and at the cache-publication boundary. The cache scan also checks the context between source entries. Cache metadata inspection and invalid-entry cleanup errors are propagated rather than treated as cache misses; HTML error-page validation likewise fails closed on filesystem open/read errors, with only normal end-of-file treated as a non-HTML result. A cache entry or temporary response that could not be inspected is therefore not accepted, and filesystem failures do not silently trigger another network download. Tests cover these error paths, concurrent/failure-path accounting of the shared byte budget, and partial destination writes. They also verify retry admission against the live manifest deadline: the selected backoff (including `Retry-After`) and a full per-request timeout must fit before another attempt starts, and the deadline is checked again after sleeping. In particular, a failed copy refunds the bytes actually consumed by the response reader, not merely the smaller number of bytes the destination reports writing; this avoids leaking manifest budget when a local write fails partway through. Tests also cover a reader temporarily reserving all remaining bytes and repeated empty reads. The full `go test -race ./...` command above checks these paths alongside the other packages.
+The download tests cover cancellation and deadline handling for fully cached manifests, including cancellation during long whitespace-prefixed cache validation, after a fresh response body completes, and at the cache-publication boundary. The cache scan also checks the context between source entries. Cache metadata inspection and invalid-entry cleanup errors are propagated rather than treated as cache misses; HTML error-page validation likewise fails closed on filesystem open/read errors, with only normal end-of-file treated as a non-HTML result. A cache entry or temporary response that could not be inspected is therefore not accepted, and filesystem failures do not silently trigger another network download. Tests cover these error paths, concurrent/failure-path accounting of the shared byte budget, and partial destination writes. They also verify that transient per-request HTTP timeouts remain retryable using a deterministic transport that waits for the actual client-timeout context, and verify retry admission against the live manifest deadline: the selected backoff (including `Retry-After`) and a full per-request timeout must fit before another attempt starts, and the deadline is checked again after sleeping. In particular, a failed copy refunds the bytes actually consumed by the response reader, not merely the smaller number of bytes the destination reports writing; this avoids leaking manifest budget when a local write fails partway through. Tests also cover a reader temporarily reserving all remaining bytes and repeated empty reads. The full `go test -race -p 1 ./...` command above checks these paths alongside the other packages.
 The converter-wrapper tests also simulate a converter replacing its temporary output or captured-log path with a symlink or hard link. The wrapper must reject these substitutions before publishing the artifact or changing an unrelated external file; the log-path test uses Linux procfs to locate the inherited stdout file and is skipped where `/proc/self/fd` is unavailable.
 
 Generated directories (`build/`, `deps/`, `dist/`, `filters/`) are listed in `.gitignore`, so they are not committed by accident. See [`CHANGELOG.md`](CHANGELOG.md) for notable changes.
@@ -240,7 +297,7 @@ For Cromite, use this output only when the specific build/configuration you are 
 1. Fork the repository if you want your own independently maintained build.
 2. Edit `lists/adblock.txt` to add/remove source URLs, and/or add another `lists/<name>.txt` manifest for a separate named list.
 3. Edit `custom-rules.txt` for local legacy-compatible network rules; it's applied to every list when non-empty (an empty file is skipped).
-4. Run the unit tests, race-enabled tests, and static analysis (`go test ./...`, `go test -race ./...`, and `go vet ./...`). Optionally run `golangci-lint run` for the additional checks configured in `.golangci.yml`.
+4. Run the unit tests, race-enabled tests, and static analysis (`go test ./...`, `go test -race -p 1 ./...`, and `go vet ./...`). Optionally run `golangci-lint run` for the additional checks configured in `.golangci.yml`.
 5. Run `bash ./build.sh`.
 6. Publish the generated `dist/<name>.dat` assets from your release process.
 
@@ -250,7 +307,7 @@ Keep custom rules within the supported syntax policy above. A rule that is usefu
 
 Third-party filter sources keep their own licenses and terms. Do not assume that the MIT license covering this repository also licenses the downloaded filter content.
 
-The build workflow (`.github/workflows/build.yml`) separates building from publishing so downloaded build tools do not run in a job with release-write permission. The read-only build job runs `go test ./...`, `go test -race ./...`, `go vet ./...`, `scripts/build_preflight_test.sh`, `scripts/prune_releases_test.sh`, and `scripts/verify_release_assets_test.sh` (Go module caching is disabled because the module has no dependencies and no `go.sum`), runs `build.sh` (which validates every generated list), and then runs `scripts/validate_test.sh` against the freshly downloaded converter. Its `GITHUB_TOKEN` is limited to `contents: read`, and checkout credentials are not persisted. Because `actions/upload-artifact` follows symbolic links while collecting matching paths, a workflow-inline check runs before upload and rejects symlinked or non-regular `dist/` and `build/` paths, empty files, hard-linked release assets/summary, and unexpected entries under `dist/`; this check is inline because the downloaded converter has already executed and must not be trusted to leave workspace scripts unchanged. The job uploads only `dist/*.dat` and `build/release-summary.md` as a one-day workflow artifact. A separate release job downloads that artifact with digest verification, runs `scripts/verify-release-assets.sh` from a fresh checkout to repeat the file-type/link checks, and is the only job granted `contents: write`; it uses the GitHub CLI for both release creation and retention cleanup, avoiding a third-party release action in the write-enabled job. It runs daily at 03:17 UTC, on manual dispatch, and on pushes to `main` that touch `lists/*.txt`, `custom-rules.txt`, `cmd/**`, `internal/**`, `build.sh`, `scripts/**`, `go.mod`, or the workflow itself. Runs are serialized (`cancel-in-progress: false`) so a release in progress is never cancelled. Each run publishes every `dist/*.dat` as a new UTC timestamp-tagged release (body from `build/release-summary.md`) and keeps only the latest 2 releases. The cleanup step paginates through all releases, excludes drafts, orders published releases by publication time, and deletes older releases together with their tags via the GitHub CLI and `jq`; it uses the release job's `contents: write` token rather than a third-party release-cleanup action. Source-download failures are release-fatal unless a caller explicitly uses the builder's `--allow-partial` option outside the release workflow. Documentation-only pushes (for example, changes limited to `README.md` or `CHANGELOG.md`) do not start an immediate build; the scheduled and manual runs remain available.
+The build workflow (`.github/workflows/build.yml`) separates building from publishing so downloaded build tools do not run in a job with release-write permission. The read-only build job runs `go test ./...`, `go test -race -p 1 ./...`, `go vet ./...`, `scripts/build_preflight_test.sh`, `scripts/prune_releases_test.sh`, and `scripts/verify_release_assets_test.sh` (Go module caching is disabled because the module has no dependencies and no `go.sum`), runs `build.sh` (which validates every generated list), and then runs `scripts/validate_test.sh` against the freshly downloaded converter. Its `GITHUB_TOKEN` is limited to `contents: read`, and checkout credentials are not persisted. Because `actions/upload-artifact` follows symbolic links while collecting matching paths, a workflow-inline check runs before upload and rejects symlinked or non-regular `dist/` and `build/` paths, empty files, hard-linked release assets/summary, and unexpected entries under `dist/`; this check is inline because the downloaded converter has already executed and must not be trusted to leave workspace scripts unchanged. The job uploads only `dist/*.dat` and `build/release-summary.md` as a one-day workflow artifact. A separate release job downloads that artifact with digest verification, runs `scripts/verify-release-assets.sh` from a fresh checkout to repeat the file-type/link checks, and is the only job granted `contents: write`; it uses the GitHub CLI for both release creation and retention cleanup, avoiding a third-party release action in the write-enabled job. It runs daily at 03:17 UTC, on manual dispatch, and on pushes to `main` that touch `lists/*.txt`, `custom-rules.txt`, `cmd/**`, `internal/**`, `build.sh`, `scripts/**`, `go.mod`, or the workflow itself. Runs are serialized (`cancel-in-progress: false`) so a release in progress is never cancelled. Each run publishes every `dist/*.dat` as a new UTC timestamp-tagged release (body from `build/release-summary.md`) and keeps only the latest 2 releases. The cleanup step paginates through all releases, excludes drafts, orders published releases by publication time, and deletes older releases together with their tags via the GitHub CLI and `jq`; it uses the release job's `contents: write` token rather than a third-party release-cleanup action. Source-download failures are release-fatal unless a caller explicitly uses the builder's `--allow-partial` option outside the release workflow. Documentation-only pushes (for example, changes limited to `README.md` or `CHANGELOG.md`) do not start an immediate build; the scheduled and manual runs remain available.
 
 ### Keep-alive workflow
 
