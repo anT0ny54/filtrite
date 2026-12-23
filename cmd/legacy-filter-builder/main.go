@@ -136,9 +136,6 @@ func runWithContext(parent context.Context, sources, custom, outFile, buildDir, 
 				fmt.Fprintf(os.Stderr, "WARNING: source %s failed: %v\n", result.URL, result.Err)
 			}
 		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("source download canceled: %w", downloadErr)
-		}
 		if !allowPartial {
 			return fmt.Errorf("source download failed; refusing to publish a partial ruleset: %w", downloadErr)
 		}
@@ -181,7 +178,7 @@ func runWithContext(parent context.Context, sources, custom, outFile, buildDir, 
 		accumulate(st)
 	}
 	if custom != "" && customInfo.Size() > 0 {
-		st, err := filter.ReadFileToSinkContext(ctx, custom, filepath.Join(buildDir, "rejected-custom.txt"), sorter.Add)
+		st, err := filter.ReadFileToSinkContext(ctx, custom, customRejectedReportPath(buildDir), sorter.Add)
 		if err != nil {
 			return err
 		}
@@ -239,6 +236,11 @@ func runWithContext(parent context.Context, sources, custom, outFile, buildDir, 
 	return nil
 }
 
+// customRejectedReportPath is the rejection report for custom-rules.txt.
+func customRejectedReportPath(buildDir string) string {
+	return filepath.Join(buildDir, "rejected-custom.txt")
+}
+
 // rejectedReportPath is the per-source rejection report location: the first
 // 12 hex characters of the URL hash keep names short but stable. It is shared
 // by the writer and the alias preflight so the two can never drift apart.
@@ -294,7 +296,7 @@ func rejectAliasedBuilderPaths(sources, custom, outFile, buildDir, cacheDir, sum
 	if custom != "" {
 		paths = append(paths, builderPath{
 			name:      "custom rejection report",
-			path:      filepath.Join(buildDir, "rejected-custom.txt"),
+			path:      customRejectedReportPath(buildDir),
 			generated: true,
 		})
 	}

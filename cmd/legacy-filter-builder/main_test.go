@@ -13,6 +13,21 @@ import (
 	"filtrite/internal/filter"
 )
 
+// writeCachedSource stores body as the shared-cache entry for sourceURL. The
+// file name is derived here with SHA-256 directly rather than through the
+// production helper, so the tests check the builder's naming independently.
+func writeCachedSource(t *testing.T, cacheDir, sourceURL, body string) {
+	t.Helper()
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(sourceURL))
+	path := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunWithCanceledContextLeavesExistingFilesUntouched(t *testing.T) {
 	dir := t.TempDir()
 	sources := filepath.Join(dir, "sources.txt")
@@ -62,14 +77,7 @@ func TestRunCompletesSummaryWhenCancellationOccursAfterOutputPublication(t *test
 	if err := os.WriteFile(sources, []byte(sourceURL+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(sourceURL))
-	cachePath := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-	if err := os.WriteFile(cachePath, []byte("||cached.example^\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedSource(t, cacheDir, sourceURL, "||cached.example^\n")
 	const previousOutput = "previous output\n"
 	if err := os.WriteFile(output, []byte(previousOutput), 0o644); err != nil {
 		t.Fatal(err)
@@ -147,14 +155,7 @@ func TestRunFailsOnPartialSourceDownloadsByDefault(t *testing.T) {
 	if err := os.WriteFile(custom, []byte("||custom.example^\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(cachedURL))
-	cachedPath := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-	if err := os.WriteFile(cachedPath, []byte("||cached.example^\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedSource(t, cacheDir, cachedURL, "||cached.example^\n")
 
 	if err := os.MkdirAll(buildDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -190,14 +191,7 @@ func TestRunAllowsExplicitPartialBuild(t *testing.T) {
 	if err := os.WriteFile(custom, []byte("||custom.example^\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(cachedURL))
-	cachedPath := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-	if err := os.WriteFile(cachedPath, []byte("||cached.example^\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedSource(t, cacheDir, cachedURL, "||cached.example^\n")
 
 	if err := runWithContext(context.Background(), sources, custom, output, buildDir, cacheDir, "", true, filter.DefaultSortChunkBytes); err != nil {
 		t.Fatal(err)
@@ -242,14 +236,7 @@ func TestRunWithCacheDoesNotCreateRawDir(t *testing.T) {
 	if err := os.WriteFile(custom, []byte("||custom.example^\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(cachedURL))
-	cachedPath := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-	if err := os.WriteFile(cachedPath, []byte("||cached.example^\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedSource(t, cacheDir, cachedURL, "||cached.example^\n")
 
 	if err := runWithContext(context.Background(), sources, custom, output, buildDir, cacheDir, filepath.Join(buildDir, "build-summary.env"), false, filter.DefaultSortChunkBytes); err != nil {
 		t.Fatal(err)
@@ -394,14 +381,7 @@ func TestRunRejectsInputAliasedThroughSymlinkedSortDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	cacheDir := filepath.Join(root, "cache")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(sourceURL))
-	cacheEntry := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-	if err := os.WriteFile(cacheEntry, []byte("||cached.example^\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedSource(t, cacheDir, sourceURL, "||cached.example^\n")
 	err := runWithContext(context.Background(), sources, "", filepath.Join(root, "filters.txt"), buildDir, cacheDir, "", false, filter.DefaultSortChunkBytes)
 	if err == nil || !strings.Contains(err.Error(), "must not alias or overlap") {
 		t.Fatalf("run error=%v, want symlink-resolved staging overlap rejection", err)
@@ -526,14 +506,7 @@ func TestRunRejectsOutputAliasedThroughSymlinkThenParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	cacheDir := filepath.Join(root, "cache")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(sourceURL))
-	cacheEntry := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-	if err := os.WriteFile(cacheEntry, []byte("||cached.example^\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedSource(t, cacheDir, sourceURL, "||cached.example^\n")
 
 	// Keep the raw "alias/.." spelling: filepath.Join would clean it before
 	// the path resolver could apply symlink-aware filesystem semantics.
