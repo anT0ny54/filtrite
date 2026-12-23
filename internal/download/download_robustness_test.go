@@ -57,6 +57,28 @@ func (c *cancelAfterErrContext) Err() error {
 	return c.Context.Err()
 }
 
+// seedOversizedCache writes a sparse 50 MiB cache entry for every URL. Each
+// entry is at the per-source limit, so together they exceed the manifest budget.
+func seedOversizedCache(t *testing.T, cacheDir string, urls []string) {
+	t.Helper()
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range urls {
+		file, err := os.Create(filepath.Join(cacheDir, SourceName(u)+".txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(50 << 20); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // seedCache writes a small valid cache entry for every URL so AllWithCache
 // treats them all as cache hits.
 func seedCache(t *testing.T, cacheDir string, urls []string) {

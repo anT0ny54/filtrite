@@ -2,8 +2,6 @@ package download
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +29,7 @@ func TestRetryableClassification(t *testing.T) {
 		{name: "http 404", err: &statusError{Code: 404, Status: "404 Not Found"}, want: false},
 		{name: "request deadline", err: context.DeadlineExceeded, want: true},
 		{name: "too large", err: ErrTooLarge, want: false},
+		{name: "connection reset", err: syscall.ECONNRESET, want: true},
 		{name: "plain error", err: errors.New("disk full"), want: false},
 	}
 	for _, tt := range tests {
@@ -298,26 +297,42 @@ func TestAllDownloadsAndRetries(t *testing.T) {
 
 func TestPerRequestTimeoutIsRetried(t *testing.T) {
 	var calls atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := calls.Add(1)
-		if n == 1 {
-			time.Sleep(50 * time.Millisecond)
-			return
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			// Wait for http.Client.Timeout to cancel the request context instead
+			// of sleeping in a localhost handler. The timeout remains real, but
+			// the retry no longer depends on server scheduling or socket timing.
+			<-req.Context().Done()
+			return nil, req.Context().Err()
 		}
-		_, _ = w.Write([]byte("||retry.example^\n"))
-	}))
-	defer srv.Close()
-
+		body := "||retry.example^\n"
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        make(http.Header),
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       req,
+		}, nil
+	})
+	c := &http.Client{Transport: transport, Timeout: time.Second}
 	dir := t.TempDir()
-	res, err := AllWithCache(context.Background(), []string{srv.URL}, dir, "", 1, 1, 10*time.Millisecond)
+	path, n, err := get(context.Background(), c, "https://example.com/list.txt", dir, 1, newByteBudget(MaxTotalBytes))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if calls.Load() != 2 {
-		t.Fatalf("server calls=%d, want 2 after per-request timeout retry", calls.Load())
+		t.Fatalf("transport calls=%d, want 2 after per-request timeout retry", calls.Load())
 	}
-	if res[0].Err != nil {
-		t.Fatalf("result error=%v", res[0].Err)
+	if n != int64(len("||retry.example^\n")) {
+		t.Fatalf("download bytes=%d, want %d", n, len("||retry.example^\n"))
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "||retry.example^\n" {
+		t.Fatalf("download body=%q, want retry response", got)
 	}
 }
 
@@ -372,12 +387,6 @@ func TestGetRechecksRemainingDeadlineAfterRequestTimeout(t *testing.T) {
 	}
 }
 
-func TestRetryableConnectionReset(t *testing.T) {
-	if !retryable(syscall.ECONNRESET) {
-		t.Fatal("ECONNRESET should be retryable")
-	}
-}
-
 func TestGetReportsActualAttemptsAndStatusOnce(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
@@ -401,27 +410,11 @@ func TestCachedBytesConsumeManifestBudget(t *testing.T) {
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "cache")
 	dir := filepath.Join(root, "out")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	urls := make([]string, 0, 11)
 	for i := 0; i < 11; i++ {
-		u := fmt.Sprintf("https://cached-%d.example/list.txt", i)
-		urls = append(urls, u)
-		sum := sha256.Sum256([]byte(u))
-		path := filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt")
-		file, err := os.Create(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := file.Truncate(50 << 20); err != nil {
-			file.Close()
-			t.Fatal(err)
-		}
-		if err := file.Close(); err != nil {
-			t.Fatal(err)
-		}
+		urls = append(urls, fmt.Sprintf("https://cached-%d.example/list.txt", i))
 	}
+	seedOversizedCache(t, cacheDir, urls)
 	_, err := AllWithCache(context.Background(), urls, dir, cacheDir, 1, 0, time.Second)
 	if err == nil || !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("err=%v, want cached bytes to exceed manifest budget", err)
@@ -496,26 +489,11 @@ func TestAllWithCacheReusesSource(t *testing.T) {
 func TestCachedBudgetOverflowMarksUnfetchedSourcesFailed(t *testing.T) {
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "cache")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	urls := make([]string, 0, 12)
+	urls := make([]string, 0, 11)
 	for i := 0; i < 11; i++ {
-		u := fmt.Sprintf("https://cached-%d.example/list.txt", i)
-		urls = append(urls, u)
-		sum := sha256.Sum256([]byte(u))
-		file, err := os.Create(filepath.Join(cacheDir, hex.EncodeToString(sum[:])+".txt"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := file.Truncate(50 << 20); err != nil {
-			file.Close()
-			t.Fatal(err)
-		}
-		if err := file.Close(); err != nil {
-			t.Fatal(err)
-		}
+		urls = append(urls, fmt.Sprintf("https://cached-%d.example/list.txt", i))
 	}
+	seedOversizedCache(t, cacheDir, urls)
 	uncached := "https://uncached.example/list.txt"
 	urls = append(urls, uncached)
 

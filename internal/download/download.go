@@ -33,6 +33,9 @@ const (
 	MaxRetryAfter        = 2 * time.Minute
 )
 
+// Version is the release version sent in the User-Agent header.
+const Version = "4.2"
+
 var ErrTooLarge = errors.New("download too large")
 
 type Result struct {
@@ -296,9 +299,7 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 		// Context cancellation/deadline failure aborts the whole manifest,
 		// including cache hits discovered before the workers started. Keep the
 		// per-source results consistent with the all-cached cancellation path.
-		for i := range results {
-			results[i].Err = err
-		}
+		markResultsFailed(results, urls, err)
 		return results, err
 	}
 
@@ -372,6 +373,25 @@ func markResultsFailed(results []Result, urls []string, err error) {
 	}
 }
 
+// attemptWindowOpen reports whether ctx still has more than window of time left
+// before its deadline. A context without a deadline always has room. A canceled
+// context or an expired deadline is returned as an error so the caller reports
+// it, rather than treating the situation as a retry that merely does not fit.
+func attemptWindowOpen(ctx context.Context, window time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true, nil
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false, context.DeadlineExceeded
+	}
+	return remaining > window, nil
+}
+
 func get(ctx context.Context, c *http.Client, rawURL, dir string, retries int, budget *byteBudget) (string, int64, error) {
 	var last error
 	// attempts counts the requests actually issued: a non-retryable failure
@@ -391,17 +411,12 @@ func get(ctx context.Context, c *http.Client, rawURL, dir string, retries int, b
 			// request timeout. Do not start an attempt that cannot fit; return
 			// the last request error instead of turning it into a deadline
 			// cancellation during backoff or the next request.
-			if err := ctx.Err(); err != nil {
+			fit, err := attemptWindowOpen(ctx, delay+c.Timeout)
+			if err != nil {
 				return "", 0, err
 			}
-			if deadline, ok := ctx.Deadline(); ok {
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					return "", 0, context.DeadlineExceeded
-				}
-				if remaining <= delay+c.Timeout {
-					break
-				}
+			if !fit {
+				break
 			}
 			timer := time.NewTimer(delay)
 			select {
@@ -418,17 +433,12 @@ func get(ctx context.Context, c *http.Client, rawURL, dir string, retries int, b
 			// Scheduler delays can consume part of the reserved request window.
 			// Recheck after backoff so a retry is not launched with less than one
 			// full per-request timeout left before the manifest deadline.
-			if err := ctx.Err(); err != nil {
+			fit, err = attemptWindowOpen(ctx, c.Timeout)
+			if err != nil {
 				return "", 0, err
 			}
-			if deadline, ok := ctx.Deadline(); ok {
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					return "", 0, context.DeadlineExceeded
-				}
-				if remaining <= c.Timeout {
-					break
-				}
+			if !fit {
+				break
 			}
 		}
 		p, n, e := getOnce(ctx, c, rawURL, dir, budget)
@@ -458,7 +468,7 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		return "", 0, err
 	}
 	req.Header.Set("Accept", "text/plain, text/*;q=0.9, */*;q=0.1")
-	req.Header.Set("User-Agent", "filtrite/4.1 (legacy-subresource-filter-builder)")
+	req.Header.Set("User-Agent", "filtrite/"+Version+" (legacy-subresource-filter-builder)")
 	resp, err := c.Do(req)
 	if err != nil {
 		return "", 0, err
@@ -484,9 +494,15 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		return "", 0, err
 	}
 	tmpPath := tmp.Name()
+	// Remove the temporary file on every failure path. After a successful rename
+	// it no longer exists under tmpPath, so the removal is skipped rather than
+	// issuing a second syscall against a path that was already published.
+	published := false
 	defer func() {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		if !published {
+			_ = os.Remove(tmpPath)
+		}
 	}()
 	reader := &budgetReader{r: io.LimitReader(resp.Body, MaxSourceBytes+1), budget: budget}
 	n, err := io.Copy(tmp, reader)
@@ -529,6 +545,7 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		refund()
 		return "", n, err
 	}
+	published = true
 	return final, n, nil
 }
 
