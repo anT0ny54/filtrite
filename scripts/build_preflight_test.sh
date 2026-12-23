@@ -506,6 +506,17 @@ assert_generated_sentinels_preserved
 [[ "$(cat "$repo/build/release-summary.md")" == 'keep release summary' ]]
 mv "$fakebin/unzip-success" "$fakebin/unzip"
 
+# CONVERTER_SHA256 is hexadecimal and case-insensitive by contract, so an uppercase
+# pin of the same archive must verify. build.sh normalizes the pin to lowercase
+# before comparing, so the result no longer depends on how sha256sum treats case.
+new_fixture pinned-uppercase-sha-accepted
+mkdir -p "$repo/deps"
+printf 'old cached converter\n' >"$repo/deps/ruleset_converter"
+chmod +x "$repo/deps/ruleset_converter"
+run_expect_failure 'GO_BUILD_GOTOOLCHAIN=local' \
+  env CONVERTER_SHA256="${archive_sha256^^}" CONVERTER_URL=https://example.com/converter.zip
+[[ "$(cat "$repo/deps/ruleset_converter")" == 'mock converter binary' ]]
+
 new_fixture pinned-cache-symlink-replacement
 mkdir -p "$repo/deps"
 printf 'external cached converter target\n' >"$work/pinned-external-converter"
