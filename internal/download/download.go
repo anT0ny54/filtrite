@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+
+	"filtrite/internal/pathutil"
 )
 
 const (
@@ -34,7 +36,7 @@ const (
 )
 
 // Version is the release version sent in the User-Agent header.
-const Version = "4.2"
+const Version = "4.3"
 
 var ErrTooLarge = errors.New("download too large")
 
@@ -279,7 +281,7 @@ func AllWithCache(ctx context.Context, urls []string, dir, cacheDir string, work
 	}
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
@@ -357,9 +359,6 @@ func cachedFileContext(ctx context.Context, cacheDir, rawURL string) (string, in
 			return "", 0, false, fmt.Errorf("remove HTML cached source %q: %w", path, err)
 		}
 		return "", 0, false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return "", 0, false, err
 	}
 	return path, info.Size(), true, nil
 }
@@ -504,6 +503,10 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		return "", 0, fmt.Errorf("inspect download temporary file: %w", err)
+	}
 	reader := &budgetReader{r: io.LimitReader(resp.Body, MaxSourceBytes+1), budget: budget}
 	n, err := io.Copy(tmp, reader)
 	// Refund every byte read from the response when this attempt is discarded.
@@ -521,14 +524,10 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 	if n == 0 {
 		return "", 0, fmt.Errorf("empty response")
 	}
-	if err := tmp.Close(); err != nil {
-		refund()
-		return "", n, err
-	}
-	// Check the temp file before the rename so an HTML error page is never
-	// visible (or cached) under its final name. This can scan a long whitespace
-	// prefix, so keep it cancellable just like shared-cache validation.
-	isHTML, err := htmlErrorContext(ctx, tmpPath)
+	// Validate through the still-open descriptor rather than reopening tmpPath:
+	// another process must not be able to redirect validation through a swapped
+	// symlink or hard link while this response is being published.
+	isHTML, err := htmlErrorFileContext(ctx, tmp, tmpPath)
 	if err != nil {
 		refund()
 		return "", 0, err
@@ -537,11 +536,17 @@ func getOnce(ctx context.Context, c *http.Client, rawURL, dir string, budget *by
 		refund()
 		return "", 0, fmt.Errorf("HTML error page")
 	}
+	if err := tmp.Close(); err != nil {
+		refund()
+		return "", n, err
+	}
 	if err := ctx.Err(); err != nil {
 		refund()
 		return "", 0, err
 	}
-	if err := os.Rename(tmpPath, final); err != nil {
+	// Rename atomically replaces the cache entry; PublishTemp verifies that the
+	// temporary pathname still names the regular file created above first.
+	if err := pathutil.PublishTemp("download temporary path", tmpPath, final, tmpInfo); err != nil {
 		refund()
 		return "", n, err
 	}
@@ -687,6 +692,22 @@ func htmlErrorContext(ctx context.Context, path string) (bool, error) {
 		return false, fmt.Errorf("open %q for HTML validation: %w", path, err)
 	}
 	defer f.Close()
+	return htmlErrorFileContext(ctx, f, path)
+}
+
+// htmlErrorFileContext validates an already-open file descriptor. Callers that
+// are about to publish a temporary file can thereby validate the file they
+// created, even if its directory entry is replaced concurrently.
+func htmlErrorFileContext(ctx context.Context, f *os.File, path string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		return false, fmt.Errorf("seek %q for HTML validation: %w", path, err)
+	}
 
 	// Skip a file-start BOM and leading Unicode whitespace incrementally.
 	// Unlike a fixed-size prefix buffer, this still detects an HTML error

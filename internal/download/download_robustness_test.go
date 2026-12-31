@@ -43,6 +43,56 @@ func (r cancelOnEOFReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type replaceDownloadTempOnEOFReader struct {
+	data       []byte
+	dir        string
+	tempPrefix string
+	target     string
+	mode       string
+	sent       bool
+	replaced   bool
+}
+
+func (r *replaceDownloadTempOnEOFReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		return copy(p, r.data), nil
+	}
+	if !r.replaced {
+		r.replaced = true
+		entries, err := os.ReadDir(r.dir)
+		if err != nil {
+			return 0, err
+		}
+		var tempPath string
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), r.tempPrefix) {
+				tempPath = filepath.Join(r.dir, entry.Name())
+				break
+			}
+		}
+		if tempPath == "" {
+			return 0, errors.New("download temporary file not found")
+		}
+		if err := os.Remove(tempPath); err != nil {
+			return 0, err
+		}
+		switch r.mode {
+		case "symlink":
+			if err := os.Symlink(r.target, tempPath); err != nil {
+				return 0, err
+			}
+		case "hardlink":
+			if err := os.Link(r.target, tempPath); err != nil {
+				return 0, err
+			}
+		default:
+			return 0, errors.New("unknown temporary-path replacement mode")
+		}
+	}
+	return 0, io.EOF
+}
+
 type cancelAfterErrContext struct {
 	context.Context
 	cancel   context.CancelFunc
@@ -91,6 +141,72 @@ func seedCache(t *testing.T, cacheDir string, urls []string) {
 		if err := os.WriteFile(path, []byte("||cached.example^\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestGetOnceRejectsReplacedTemporaryDownloadPath(t *testing.T) {
+	const (
+		sourceURL  = "https://download.example/list.txt"
+		bodyText   = "||downloaded.example^\n"
+		targetText = "||external.example^\n"
+	)
+	for _, mode := range []string{"symlink", "hardlink"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			target := filepath.Join(root, "external.txt")
+			if err := os.WriteFile(target, []byte(targetText), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			reader := &replaceDownloadTempOnEOFReader{
+				data:       []byte(bodyText),
+				dir:        root,
+				tempPrefix: "." + SourceName(sourceURL) + ".txt.tmp-",
+				target:     target,
+				mode:       mode,
+			}
+			client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        make(http.Header),
+					Body:          io.NopCloser(reader),
+					ContentLength: int64(len(bodyText)),
+					Request:       req,
+				}, nil
+			})}
+			budget := newByteBudget(MaxTotalBytes)
+
+			path, n, err := getOnce(context.Background(), client, sourceURL, root, budget)
+			if err == nil || !strings.Contains(err.Error(), "temporary path") {
+				t.Fatalf("getOnce error=%v, want temporary-path replacement rejection", err)
+			}
+			if path != "" || n != int64(len(bodyText)) {
+				t.Fatalf("getOnce path=%q bytes=%d, want no path and %d copied bytes", path, n, len(bodyText))
+			}
+			if !reader.replaced {
+				t.Fatal("response reader did not replace the temporary path")
+			}
+			gotTarget, readErr := os.ReadFile(target)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(gotTarget) != targetText {
+				t.Fatalf("external target changed to %q, want %q", gotTarget, targetText)
+			}
+			final := filepath.Join(root, SourceName(sourceURL)+".txt")
+			if _, statErr := os.Lstat(final); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("final cache path stat error=%v, want os.ErrNotExist", statErr)
+			}
+			entries, readErr := os.ReadDir(root)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 1 || entries[0].Name() != "external.txt" {
+				t.Fatalf("directory entries after rejected publication=%v, want only external.txt", entries)
+			}
+			if got := budget.remainingBytes(); got != MaxTotalBytes {
+				t.Fatalf("remaining budget=%d, want full refund %d", got, MaxTotalBytes)
+			}
+		})
 	}
 }
 
