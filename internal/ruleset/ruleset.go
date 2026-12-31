@@ -144,15 +144,18 @@ func Convert(ctx context.Context, o Options) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("inspect temporary output: %w", err)
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temporary output: %w", err)
-	}
+	// Keep the original descriptor open until publication. The converter writes
+	// through the pathname, while descriptor-based chmod below ensures a path
+	// swap cannot redirect permission changes to an unrelated target.
+	tmpClosed := false
 	// The temporary output is removed on every failure path. After a successful
 	// rename it no longer exists under tmpPath, so the cleanup is skipped rather
 	// than issuing a second removal against a path that was already published.
 	tmpPublished := false
 	defer func() {
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
 		if !tmpPublished {
 			_ = os.Remove(tmpPath)
 		}
@@ -260,8 +263,28 @@ func Convert(ctx context.Context, o Options) error {
 		return fmt.Errorf("converter created empty output")
 	}
 	// CreateTemp uses 0600; published artifacts should be world-readable.
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
+	// Chmod the original descriptor, not the path that an external converter
+	// may have replaced after the identity check above.
+	if err := tmp.Chmod(0o644); err != nil {
 		return fmt.Errorf("set output permissions: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync converter output: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close converter output: %w", err)
+	}
+	tmpClosed = true
+	// Recheck after closing: the first identity check protects descriptor
+	// chmod, while this one ensures only the original file is renamed.
+	info, err = os.Lstat(tmpPath)
+	switch {
+	case err != nil:
+		return fmt.Errorf("inspect temporary converter output before publication: %w", err)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("converter output is not a regular file")
+	case !os.SameFile(tmpInfo, info):
+		return fmt.Errorf("converter replaced its temporary output file")
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("converter canceled before publication: %w", err)

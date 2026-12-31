@@ -301,6 +301,9 @@ func TestConvertDoesNotTruncateExternalHardLinkToLog(t *testing.T) {
 	if got, err := os.ReadFile(output); err != nil || string(got) != "ruleset" {
 		t.Fatalf("converter output=%q err=%v, want ruleset", got, err)
 	}
+	if info, err := os.Stat(output); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("converter output permissions=%v err=%v, want 0644", info, err)
+	}
 }
 
 func TestConvertRejectsNonRegularLogPath(t *testing.T) {
