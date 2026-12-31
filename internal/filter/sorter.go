@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"filtrite/internal/pathutil"
 )
 
 // DefaultSortChunkBytes bounds the in-memory rule set used by the production
@@ -143,15 +145,21 @@ func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (resu
 		return SortResult{}, err
 	}
 	tmpPath := tmp.Name()
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return SortResult{}, fmt.Errorf("inspect temporary generated filter list: %w", err)
+	}
 	// Remove the temporary file on every failure path. Once it has been renamed
 	// onto output it no longer exists under tmpPath, so skip the second removal.
 	tmpPublished := false
 	defer func() {
+		_ = tmp.Close() // no-op after the explicit Close below; covers early errors
 		if !tmpPublished {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	defer tmp.Close() // no-op after the explicit Close below; covers early error returns
 
 	// Merge in bounded rounds until few enough chunks remain for the final
 	// single-pass merge. Intermediate rounds must NOT deduplicate: a
@@ -177,24 +185,34 @@ func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (resu
 	if err := w.Flush(); err != nil {
 		return SortResult{}, fmt.Errorf("flush generated filter list: %w", err)
 	}
+	// Change permissions through the original descriptor, never by pathname:
+	// a replaced temporary directory entry must not let chmod modify an
+	// unrelated symlink or hard-link target.
+	if err := tmp.Chmod(0o644); err != nil {
+		return SortResult{}, fmt.Errorf("set generated filter list permissions: %w", err)
+	}
 	if err := tmp.Sync(); err != nil {
 		return SortResult{}, fmt.Errorf("sync generated filter list: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return SortResult{}, fmt.Errorf("close generated filter list: %w", err)
 	}
-	// CreateTemp uses 0600; published artifacts should be world-readable.
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
-		return SortResult{}, fmt.Errorf("set generated filter list permissions: %w", err)
-	}
 	if err := ctx.Err(); err != nil {
 		return SortResult{}, fmt.Errorf("sort canceled before publication: %w", err)
 	}
-	if err := os.Rename(tmpPath, output); err != nil {
-		return SortResult{}, fmt.Errorf("replace %s: %w", output, err)
+	if err := publishSortedOutput(tmpPath, output, tmpInfo); err != nil {
+		return SortResult{}, fmt.Errorf("publish generated filter list: %w", err)
 	}
 	tmpPublished = true
 	return result, nil
+}
+
+// publishSortedOutput refuses to publish a temporary path that no longer
+// names the regular file created by FinishContext. The descriptor-based chmod
+// happens before this check, so a substituted path cannot redirect permissions
+// to an unrelated target.
+func publishSortedOutput(tmpPath, output string, original os.FileInfo) error {
+	return pathutil.PublishTemp("temporary generated filter list", tmpPath, output, original)
 }
 
 // mergeRound merges consecutive groups of at most fanIn sorted chunks into
@@ -204,6 +222,13 @@ func (s *ExternalSorter) FinishContext(ctx context.Context, output string) (resu
 // still removes them on any error path.
 func (s *ExternalSorter) mergeRound(ctx context.Context, chunks []string, fanIn int) ([]string, error) {
 	next := make([]string, 0, (len(chunks)+fanIn-1)/fanIn)
+	// Inputs leave the cleanup list once their group has been merged and
+	// deleted. The deferred update runs on every return path, so a failure in a
+	// later group still leaves the cleanup list accurate.
+	var consumed []string
+	defer func() {
+		s.chunks = dropChunkPaths(s.chunks, consumed)
+	}()
 	for start := 0; start < len(chunks); start += fanIn {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("sort canceled during merge: %w", err)
@@ -238,8 +263,24 @@ func (s *ExternalSorter) mergeRound(ctx context.Context, chunks []string, fanIn 
 		for _, path := range group {
 			_ = os.Remove(path)
 		}
+		consumed = append(consumed, group...)
 	}
 	return next, nil
+}
+
+// dropChunkPaths removes paths from a cleanup list in a single pass.
+func dropChunkPaths(chunks, paths []string) []string {
+	if len(paths) == 0 {
+		return chunks
+	}
+	drop := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		drop[path] = struct{}{}
+	}
+	return slices.DeleteFunc(chunks, func(path string) bool {
+		_, ok := drop[path]
+		return ok
+	})
 }
 
 // mergeToWriterContext k-way merges the sorted chunk files into w and returns

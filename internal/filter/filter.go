@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"filtrite/internal/pathutil"
 )
 
 const maxRuleLineBytes = 2 << 20
@@ -60,6 +62,12 @@ func ReadFileToSinkContext(ctx context.Context, input, rejectedPath string, sink
 		return Stats{}, fmt.Errorf("create rejected report: %w", err)
 	}
 	rejTempPath := rejFile.Name()
+	rejInfo, err := rejFile.Stat()
+	if err != nil {
+		_ = rejFile.Close()
+		_ = os.Remove(rejTempPath)
+		return Stats{}, fmt.Errorf("inspect temporary rejected report: %w", err)
+	}
 	reportCommitted := false
 	rej := bufio.NewWriterSize(rejFile, 64<<10)
 	// Flush and close on every return path. A scan or sink error should not
@@ -78,7 +86,10 @@ func ReadFileToSinkContext(ctx context.Context, input, rejectedPath string, sink
 			finalizeErr = errors.Join(finalizeErr, fmt.Errorf("close rejected report: %w", err))
 		}
 		if finalizeErr == nil {
-			if err := os.Rename(rejTempPath, rejectedPath); err != nil {
+			// The descriptor was closed and chmodded above; PublishTemp rejects a
+			// temporary path that was replaced by a symlink, special file, or
+			// unrelated hard link before renaming it over the report.
+			if err := pathutil.PublishTemp("temporary rejected report", rejTempPath, rejectedPath, rejInfo); err != nil {
 				finalizeErr = fmt.Errorf("replace rejected report: %w", err)
 			} else {
 				reportCommitted = true
@@ -336,6 +347,12 @@ func normalizeNetwork(line string, exception bool) (string, string, bool) {
 		// cannot represent.
 		if !validAnchoredTail(tail) {
 			return "", "", false
+		}
+		// A host-only anchored rule without an end anchor ("|https://host") is a
+		// bare prefix match: it would also match "https://host.evil/". Apply the
+		// same terminator requirement as the "||host" branch.
+		if tail == "" && !hasEnd {
+			return "", "unterminated-host-rule", false
 		}
 		// Hostnames are case-insensitive, and GURL lower-cases the host
 		// component of every request URL before matching regardless of

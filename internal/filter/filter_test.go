@@ -766,3 +766,30 @@ func TestReadFileToSinkContextStopsBetweenLinesAndCommitsPartialReport(t *testin
 		t.Fatalf("partial rejected report was not committed on cancellation: %q", report)
 	}
 }
+
+// A host-only anchored URL rule without an end anchor is a prefix match that
+// would also block unrelated hosts such as "ads.example.evil.example". It must
+// be rejected the same way an unterminated "||host" rule is, while an explicit
+// end anchor or a path keeps the rule accepted.
+func TestAnchoredHostOnlyRuleRequiresTerminator(t *testing.T) {
+	for _, rule := range []string{
+		"|https://ads.example",
+		"|http://ads.example",
+		"|https://ads.example$third-party",
+		"@@|https://ads.example",
+	} {
+		if got, reason, ok := normalize(rule); ok || reason != "unterminated-host-rule" {
+			t.Fatalf("normalize(%q)=(%q,%q,%v), want unterminated-host-rule rejection", rule, got, reason, ok)
+		}
+	}
+	for _, rule := range []string{
+		"|https://ads.example|",
+		"|https://ads.example/",
+		"|https://ads.example/x",
+		"|https://ads.example|$third-party",
+	} {
+		if _, reason, ok := normalize(rule); !ok {
+			t.Fatalf("normalize(%q) rejected with %q, want accepted", rule, reason)
+		}
+	}
+}

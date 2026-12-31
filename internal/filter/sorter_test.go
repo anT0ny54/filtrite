@@ -87,6 +87,9 @@ func TestExternalSorterMergesDeduplicatesAndGuardsBareDomains(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("output=%q, want %q", got, want)
 	}
+	if info, err := os.Stat(output); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("generated filter permissions=%v err=%v, want 0644", info, err)
+	}
 }
 
 func TestExternalSorterForcesMultipleChunks(t *testing.T) {
@@ -358,4 +361,115 @@ func TestExternalSorterTemporaryFileNamedAfterOutputAndNeverLeaked(t *testing.T)
 			t.Fatalf("temporary files left after failed publish: %v", left)
 		}
 	})
+}
+
+func TestPublishSortedOutputRejectsReplacedTemporaryPath(t *testing.T) {
+	for _, replacement := range []string{"symlink", "hardlink"} {
+		t.Run(replacement, func(t *testing.T) {
+			dir := t.TempDir()
+			tmp, err := os.CreateTemp(dir, ".filters.txt.tmp-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmpPath := tmp.Name()
+			if _, err := tmp.WriteString("generated rules\n"); err != nil {
+				t.Fatal(err)
+			}
+			originalInfo, err := tmp.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tmp.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			external := filepath.Join(dir, "external.txt")
+			output := filepath.Join(dir, "filters.txt")
+			const sentinel = "preserve external data\n"
+			if err := os.WriteFile(external, []byte(sentinel), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			const previousOutput = "preserve previous filter output\n"
+			if err := os.WriteFile(output, []byte(previousOutput), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(tmpPath); err != nil {
+				t.Fatal(err)
+			}
+			if replacement == "symlink" {
+				if err := os.Symlink(external, tmpPath); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			} else if err := os.Link(external, tmpPath); err != nil {
+				t.Skipf("hard links unavailable: %v", err)
+			}
+
+			err = publishSortedOutput(tmpPath, output, originalInfo)
+			if err == nil || !strings.Contains(err.Error(), "temporary generated filter list") {
+				t.Fatalf("publishSortedOutput error=%v, want temporary-file identity rejection", err)
+			}
+			if got, readErr := os.ReadFile(output); readErr != nil || string(got) != previousOutput {
+				t.Fatalf("previous filter output was replaced: got=%q err=%v", got, readErr)
+			}
+			if got, readErr := os.ReadFile(external); readErr != nil || string(got) != sentinel {
+				t.Fatalf("external target content changed: got=%q err=%v", got, readErr)
+			}
+			if info, statErr := os.Stat(external); statErr != nil || info.Mode().Perm() != 0o600 {
+				t.Fatalf("external target permissions changed: info=%v err=%v", info, statErr)
+			}
+		})
+	}
+}
+
+// countdownErrContext reports cancellation after a fixed number of Err calls,
+// letting a test stop mergeRound precisely at the start of a later group.
+type countdownErrContext struct {
+	context.Context
+	remaining int
+}
+
+func (c *countdownErrContext) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
+// A failure in a later merge group must leave the cleanup list naming only
+// files that still exist: inputs already merged and deleted are dropped, and
+// the completed group's output stays tracked.
+func TestMergeRoundFailureKeepsCleanupListAccurate(t *testing.T) {
+	dir := t.TempDir()
+	sorter, err := NewExternalSorter(filepath.Join(dir, "sort"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []string{"||a.example/x", "||b.example/x"} {
+		if err := sorter.Add(rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inputs := append([]string(nil), sorter.chunks...)
+	if len(inputs) != 2 {
+		t.Fatalf("setup produced %d chunks, want 2", len(inputs))
+	}
+	// Calls per single-chunk group: group start, merge start, open loop, first
+	// iteration. Four passing calls therefore complete group one and cancel at
+	// the start of group two.
+	ctx := &countdownErrContext{Context: context.Background(), remaining: 4}
+	if _, err := sorter.mergeRound(ctx, inputs, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("mergeRound error=%v, want context.Canceled", err)
+	}
+	for _, path := range sorter.chunks {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("cleanup list names a missing file %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(inputs[0]); !os.IsNotExist(err) {
+		t.Fatalf("merged input still exists: %v", err)
+	}
+	if len(sorter.chunks) != 2 {
+		t.Fatalf("cleanup list=%v, want the unmerged input and the completed output", sorter.chunks)
+	}
 }
