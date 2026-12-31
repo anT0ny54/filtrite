@@ -37,6 +37,7 @@ go_mod_versions="$(awk '
   }
   $1 == "toolchain" {
     toolchain_count++
+    # Reject duplicates before selecting the effective toolchain version.
     if (toolchain_count > 1 || NF < 2 || (NF > 2 && $3 !~ /^\/\//)) {
       invalid = 1
     } else {
