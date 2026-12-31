@@ -140,6 +140,33 @@ func TestRunCompletesSummaryWhenCancellationOccursAfterOutputPublication(t *test
 	}
 }
 
+func TestRunCreatesSummaryParentBeforeFailedSourceDownload(t *testing.T) {
+	dir := t.TempDir()
+	sources := filepath.Join(dir, "sources.txt")
+	buildDir := filepath.Join(dir, "work")
+	cacheDir := filepath.Join(dir, "cache")
+	output := filepath.Join(dir, "filters.txt")
+	summary := filepath.Join(dir, "summaries", "nested", "build-summary.env")
+	failedURL := "https://127.0.0.1:1/missing.txt"
+	if err := os.WriteFile(sources, []byte(failedURL+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runWithContext(context.Background(), sources, "", output, buildDir, cacheDir, summary, false, filter.DefaultSortChunkBytes)
+	if err == nil || !strings.Contains(err.Error(), "refusing to publish a partial ruleset") {
+		t.Fatalf("run error=%v, want source-download failure", err)
+	}
+	if info, statErr := os.Stat(filepath.Dir(summary)); statErr != nil || !info.IsDir() {
+		t.Fatalf("summary parent was not created before the failed download: info=%v err=%v", info, statErr)
+	}
+	if _, statErr := os.Stat(summary); !os.IsNotExist(statErr) {
+		t.Fatalf("summary file exists after failed download: stat=%v", statErr)
+	}
+	if _, statErr := os.Stat(output); !os.IsNotExist(statErr) {
+		t.Fatalf("output was published after failed download: stat=%v", statErr)
+	}
+}
+
 func TestRunFailsOnPartialSourceDownloadsByDefault(t *testing.T) {
 	dir := t.TempDir()
 	sources := filepath.Join(dir, "sources.txt")
@@ -518,5 +545,109 @@ func TestRunRejectsOutputAliasedThroughSymlinkThenParent(t *testing.T) {
 	got, readErr := os.ReadFile(sources)
 	if readErr != nil || string(got) != manifest {
 		t.Fatalf("source manifest changed during alias preflight: got=%q err=%v", got, readErr)
+	}
+}
+
+func TestWriteBuildSummaryDoesNotModifyExternalHardLink(t *testing.T) {
+	dir := t.TempDir()
+	external := filepath.Join(dir, "external.txt")
+	summary := filepath.Join(dir, "build-summary.env")
+	const externalContents = "preserve external data\n"
+	if err := os.WriteFile(external, []byte(externalContents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(external, summary); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+
+	const summaryContents = "sources_configured=1\nsources_succeeded=1\n"
+	if err := writeBuildSummary(summary, []byte(summaryContents)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(external); err != nil || string(got) != externalContents {
+		t.Fatalf("external hard-link target changed: got=%q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(summary); err != nil || string(got) != summaryContents {
+		t.Fatalf("summary=%q err=%v, want atomically published contents", got, err)
+	}
+}
+
+func TestWriteBuildSummaryFailedRenameRemovesTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	summary := filepath.Join(dir, "build-summary.env")
+	if err := os.Mkdir(summary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const sentinel = "keep directory contents\n"
+	if err := os.WriteFile(filepath.Join(summary, "sentinel"), []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeBuildSummary(summary, []byte("sources_configured=1\n")); err == nil {
+		t.Fatal("writeBuildSummary succeeded when rename destination was a directory")
+	}
+	if got, err := os.ReadFile(filepath.Join(summary, "sentinel")); err != nil || string(got) != sentinel {
+		t.Fatalf("existing destination directory changed: got=%q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(summary) {
+		t.Fatalf("temporary summary leaked after failed rename: entries=%v", entries)
+	}
+}
+
+func TestPublishBuildSummaryRejectsReplacedTemporaryPath(t *testing.T) {
+	for _, replacement := range []string{"symlink", "hard link"} {
+		t.Run(replacement, func(t *testing.T) {
+			dir := t.TempDir()
+			tmp, err := os.CreateTemp(dir, ".build-summary.env.tmp-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tmpPath := tmp.Name()
+			defer os.Remove(tmpPath)
+			if _, err := tmp.WriteString("intended summary\n"); err != nil {
+				t.Fatal(err)
+			}
+			originalInfo, err := tmp.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tmp.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			external := filepath.Join(dir, "external.txt")
+			const externalContents = "preserve external data\n"
+			if err := os.WriteFile(external, []byte(externalContents), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(tmpPath); err != nil {
+				t.Fatal(err)
+			}
+			switch replacement {
+			case "symlink":
+				if err := os.Symlink(external, tmpPath); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			case "hard link":
+				if err := os.Link(external, tmpPath); err != nil {
+					t.Skipf("hard links unavailable: %v", err)
+				}
+			}
+
+			summary := filepath.Join(dir, "build-summary.env")
+			if err := publishBuildSummary(tmpPath, summary, originalInfo); err == nil {
+				t.Fatal("publishBuildSummary accepted a replaced temporary path")
+			}
+			if _, err := os.Lstat(summary); !os.IsNotExist(err) {
+				t.Fatalf("summary destination exists after rejected replacement: err=%v", err)
+			}
+			if got, err := os.ReadFile(external); err != nil || string(got) != externalContents {
+				t.Fatalf("external target changed: got=%q err=%v", got, err)
+			}
+		})
 	}
 }

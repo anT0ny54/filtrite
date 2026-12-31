@@ -94,6 +94,14 @@ func runWithContext(parent context.Context, sources, custom, outFile, buildDir, 
 	if err := os.MkdirAll(buildDir, 0o755); err != nil {
 		return err
 	}
+	// The summary is written after the output commit point, so its parent
+	// directory must exist before any download or publication. Creating it here
+	// makes a missing directory fail before the new output is published.
+	if summaryPath != "" {
+		if err := os.MkdirAll(filepath.Dir(summaryPath), 0o755); err != nil {
+			return fmt.Errorf("create build summary directory: %w", err)
+		}
+	}
 	// Snapshots land in the shared cache directory whenever one is
 	// configured. Only a hand-run builder without --cache-dir uses the
 	// per-list raw/ staging directory: it is wiped here so stale snapshots
@@ -229,11 +237,61 @@ func runWithContext(parent context.Context, sources, custom, outFile, buildDir, 
 		fmt.Fprintf(&sb, "rules_rejected=%d\n", totalRejected)
 		fmt.Fprintf(&sb, "rules_duplicates=%d\n", result.Duplicates)
 		fmt.Fprintf(&sb, "rules_output=%d\n", result.Rules)
-		if err := os.WriteFile(summaryPath, []byte(sb.String()), 0o644); err != nil {
+		if err := writeBuildSummary(summaryPath, []byte(sb.String())); err != nil {
 			return fmt.Errorf("write build summary: %w", err)
 		}
 	}
 	return nil
+}
+
+// writeBuildSummary publishes the machine-readable summary atomically.
+// Writing directly to the final path could expose a truncated key=value file
+// after a short write or filesystem error. A same-directory temporary file
+// also ensures that replacing an existing hard link never modifies its other
+// name. Immediately before publication, the temporary path is checked to make
+// sure it still identifies the original regular file created by this build.
+func writeBuildSummary(path string, contents []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temporary summary: %w", err)
+	}
+	tmpPath := tmp.Name()
+	published := false
+	defer func() {
+		_ = tmp.Close()
+		if !published {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	tmpInfo, err := tmp.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect temporary summary: %w", err)
+	}
+	if _, err := tmp.Write(contents); err != nil {
+		return fmt.Errorf("write temporary summary: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		return fmt.Errorf("set summary permissions: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temporary summary: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary summary: %w", err)
+	}
+	if err := publishBuildSummary(tmpPath, path, tmpInfo); err != nil {
+		return err
+	}
+	published = true
+	return nil
+}
+
+// publishBuildSummary verifies that the temporary path still names the regular
+// file created by writeBuildSummary before replacing the destination. This
+// mirrors the converter wrapper's temporary-file identity check and rejects
+// symlink, special-file, or unrelated hard-link substitutions visible then.
+func publishBuildSummary(tmpPath, path string, originalInfo os.FileInfo) error {
+	return pathutil.PublishTemp("temporary summary", tmpPath, path, originalInfo)
 }
 
 // customRejectedReportPath is the rejection report for custom-rules.txt.
