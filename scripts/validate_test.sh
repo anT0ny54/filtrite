@@ -56,6 +56,29 @@ RULES
 cat >"$work/bad-unterminated-host.txt" <<'RULES'
 ||example.com
 RULES
+# Modifier edge cases that normalize rejects in filter.go. Each must stay
+# rejected so the shell mirror cannot drift into accepting them.
+cat >"$work/bad-empty-modifier.txt" <<'RULES'
+||example.com^$
+RULES
+cat >"$work/bad-negated-match-case.txt" <<'RULES'
+||example.com/a$~match-case
+RULES
+cat >"$work/bad-negated-activation.txt" <<'RULES'
+@@||example.com^$~document
+RULES
+cat >"$work/bad-element-value.txt" <<'RULES'
+||example.com^$third-party=x
+RULES
+cat >"$work/bad-unterminated-anchored-host.txt" <<'RULES'
+|https://example.com
+RULES
+cat >"$work/bad-unterminated-anchored-host-modifier.txt" <<'RULES'
+|http://example.com$third-party
+RULES
+cat >"$work/bad-duplicate-domain.txt" <<'RULES'
+||example.com^$domain=b.example|b.example
+RULES
 
 for bad in "$work"/bad-*.txt; do
   if bash "$root/scripts/validate.sh" "$bad" >/dev/null 2>&1; then

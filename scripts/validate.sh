@@ -105,7 +105,8 @@ BEGIN{bad=0}
     # trailing "|" is the end anchor and is not part of the URL; any other "|"
     # (including a second trailing one) stays in the URL and fails the
     # character-set check below, matching validAnchoredTail in filter.go.
-    if(url~/\|$/) url=substr(url,1,length(url)-1)
+    anchored_end=0
+    if(url~/\|$/){url=substr(url,1,length(url)-1); anchored_end=1}
 
     if(url!~/^https?:\/\/[A-Za-z0-9.-]+([\/?#][A-Za-z0-9._~!&()*+,;=:@%\/?#-]*)?$/){
       print "malformed anchored URL: " NR;bad=1;next
@@ -118,6 +119,8 @@ BEGIN{bad=0}
     sub(/^https?:\/\//,"",authority)
     host=authority
     sub(/[\/?#].*$/,"",host)
+    # Host-only anchored rules need an end anchor, matching normalizeNetwork.
+    if(host==authority && !anchored_end){print "unterminated host rule: " NR;bad=1;next}
     herr=host_error(host)
     if(herr!=""){print herr ": " NR;bad=1;next}
     next
